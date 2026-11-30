@@ -97,7 +97,7 @@ fn print_help() {
          \n\
          Configuration (environment variables):\n\
          \x20 VTD_BACKEND            phonon (default) or whisper\n\
-         \x20 VTD_KEYBOARD_DEVICE    /dev/input/eventN (default: autodetected)\n\
+         \x20 VTD_KEYBOARD_DEVICE    /dev/input/eventN override (default: all physical keyboards)\n\
          \x20 VTD_TRIGGER_KEY        Linux key code to hold (default: 100 = KEY_RIGHTALT)\n\
          \x20 VTD_MIC_TARGET         PipeWire source target id/name (default: PipeWire default)\n\
          \x20 VTD_PHONON_SOCKET      Unix socket of the Phonon server (default: $XDG_RUNTIME_DIR/vtd/phonon.sock)\n\

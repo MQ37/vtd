@@ -1,14 +1,11 @@
 use crate::config::{Backend, Config};
 use crate::keyboard;
-use std::fs::{self, File};
-use std::io::Read;
+use std::fs;
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
-const EV_KEY: u16 = 1;
-const EVENT_SIZE: usize = 24; // struct input_event on 64-bit Linux: 2x i64 + 2x u16 + i32
 const RELEASE_DEBOUNCE: Duration = Duration::from_millis(500);
 const MIN_RECORDING: Duration = Duration::from_millis(300);
 
@@ -18,15 +15,7 @@ enum Msg {
 }
 
 pub fn run(cfg: Config) {
-    let keyboard_device = match cfg.keyboard_device.clone().or_else(keyboard::autodetect) {
-        Some(p) => p,
-        None => {
-            eprintln!(
-                "vtd: could not autodetect a keyboard device; set VTD_KEYBOARD_DEVICE=/dev/input/eventN"
-            );
-            std::process::exit(1);
-        }
-    };
+    let keyboard_device = cfg.keyboard_device.clone();
 
     eprintln!(
         "vtd: keyboard={:?} trigger_key={} mic_target={:?} backend={:?} phonon_socket={:?} whisper_bin={:?} model={:?}",
@@ -38,10 +27,9 @@ pub fn run(cfg: Config) {
     let reader_tx = tx.clone();
     let trigger_key = cfg.trigger_key;
     std::thread::spawn(move || {
-        if let Err(e) = read_keyboard(&keyboard_device, trigger_key, reader_tx) {
-            eprintln!("vtd: keyboard reader error: {e}");
-            std::process::exit(1);
-        }
+        keyboard::watch(keyboard_device, trigger_key, || {
+            let _ = reader_tx.send(Msg::KeyPulse);
+        });
     });
 
     // ticker thread just to guarantee we periodically re-check even under load
@@ -92,19 +80,6 @@ pub fn run(cfg: Config) {
                     }
                 }
             }
-        }
-    }
-}
-
-fn read_keyboard(path: &PathBuf, trigger_key: u16, tx: mpsc::Sender<Msg>) -> std::io::Result<()> {
-    let mut f = File::open(path)?;
-    let mut buf = [0u8; EVENT_SIZE];
-    loop {
-        f.read_exact(&mut buf)?;
-        let ev_type = u16::from_ne_bytes([buf[16], buf[17]]);
-        let code = u16::from_ne_bytes([buf[18], buf[19]]);
-        if ev_type == EV_KEY && code == trigger_key {
-            let _ = tx.send(Msg::KeyPulse);
         }
     }
 }

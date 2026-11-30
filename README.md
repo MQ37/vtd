@@ -168,7 +168,7 @@ the lock files, bump `IMAGE` in `src/phonon.rs`, and re-run `vtd install`.
 
 ## How it works
 
-1. A background thread reads raw `evdev` events from your keyboard device,
+1. A background thread reads raw `evdev` events from all physical keyboard interfaces,
    watching for a specific key (default: Right Alt).
 2. On key-down, `pw-record` starts capturing 16 kHz mono audio from your
    default microphone (or a configured PipeWire source).
@@ -216,7 +216,7 @@ if they are set when you run it (except `VTD_PHONON_SOCKET`, which only applies 
 | Variable | Default | Purpose |
 |---|---|---|
 | `VTD_BACKEND` | `phonon` | `phonon` or `whisper` |
-| `VTD_KEYBOARD_DEVICE` | autodetected | `/dev/input/eventN` for your keyboard |
+| `VTD_KEYBOARD_DEVICE` | all physical keyboards | Optional single-device override (`/dev/input/eventN` or stable `/dev/input/by-id/…` path) |
 | `VTD_TRIGGER_KEY` | `100` (`KEY_RIGHTALT`) | Linux key code to hold |
 | `VTD_KEY_DELAY` | `5` | ms between typed keys (`ydotool type --key-delay`; ydotool's own default is 20) |
 | `VTD_KEY_HOLD` | `5` | ms each key is held (`ydotool type --key-hold`; ydotool's own default is 20) |
@@ -226,14 +226,17 @@ if they are set when you run it (except `VTD_PHONON_SOCKET`, which only applies 
 | `VTD_WHISPER_MODEL` | `~/.local/share/vtd/models/ggml-large-v3-turbo.bin` | ggml model for whisper-cli |
 | `VTD_WHISPER_LD_LIBRARY_PATH` | unset | extra `LD_LIBRARY_PATH` for whisper-cli (non-standard ROCm installs) |
 
-Keyboard device autodetection walks `/proc/bus/input/devices` looking for a
-device with a `kbd` event handler, preferring one with "keyboard" in its
-name. It isn't foolproof on every laptop/keyboard combination — if `vtd`
-picks the wrong device (or your Right Alt doesn't fire, e.g. no physical key
-present), override `VTD_KEYBOARD_DEVICE` / `VTD_TRIGGER_KEY` directly. You can
-find your keyboard's event number and a candidate trigger key's code by
-watching `cat /proc/bus/input/devices` and reading raw events from the
-candidate `/dev/input/eventN`.
+Keyboard autodetection watches every physical device with a `kbd` handler and
+the configured trigger key in its capability bitmap. Laptop and external
+keyboards work together; discovery refreshes once a second, so USB unplugging
+and reconnecting need no daemon restart. Virtual input devices (including
+ydotool's own injected keyboard) are excluded. Only the configured trigger
+events affect recording; other keys are not logged.
+
+Set `VTD_KEYBOARD_DEVICE` only to restrict VTD to one device; prefer a stable
+`/dev/input/by-id/…` path over a changing event number. `VTD_TRIGGER_KEY` uses
+Linux evdev codes (Right Alt is `100`), not X11/xev keycodes. Every watched
+device still needs read permission. Startup logs identify the devices opened.
 
 ## Whisper backend on AMD Strix Halo (ROCm/HIP)
 
