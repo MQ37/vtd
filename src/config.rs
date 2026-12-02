@@ -1,4 +1,6 @@
-use std::path::PathBuf;
+use std::io::{self, Read};
+use std::os::unix::fs::OpenOptionsExt;
+use std::path::{Path, PathBuf};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Backend {
@@ -102,9 +104,86 @@ pub fn models_dir() -> PathBuf {
     data_dir().join("models")
 }
 
-pub fn systemd_user_dir() -> PathBuf {
-    std::env::var("XDG_CONFIG_HOME")
+fn config_home() -> PathBuf {
+    std::env::var_os("XDG_CONFIG_HOME")
         .map(PathBuf::from)
-        .unwrap_or_else(|_| home_dir().join(".config"))
-        .join("systemd/user")
+        .filter(|path| path.is_absolute())
+        .unwrap_or_else(|| home_dir().join(".config"))
+}
+
+pub fn systemd_user_dir() -> PathBuf {
+    config_home().join("systemd/user")
+}
+
+/// A bad optional configuration must not interrupt dictation.
+pub fn transcription_prompt() -> Option<String> {
+    let path = config_home().join("vtd/config");
+    read_prompt(&path).unwrap_or_else(|err| {
+        eprintln!("vtd: ignoring transcription prompt from {path:?}: {err}");
+        None
+    })
+}
+
+fn read_prompt(config: &Path) -> io::Result<Option<String>> {
+    let settings = match read_small_text(config) {
+        Ok(text) => text,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(err),
+    };
+    let mut prompt_file = None;
+    for (index, line) in settings.lines().enumerate() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        match line.split_once('=').map(|(key, value)| (key.trim(), value.trim())) {
+            Some(("prompt_file", value)) if !value.is_empty() && prompt_file.is_none() => {
+                prompt_file = Some(value);
+            }
+            _ => return Err(io::Error::new(io::ErrorKind::InvalidData,
+                format!("expected a single prompt_file setting (line {})", index + 1))),
+        }
+    }
+    let Some(file) = prompt_file else { return Ok(None) };
+    let path = config.parent().unwrap_or_else(|| Path::new("")).join(file);
+    let text = read_small_text(&path)?;
+    let prompt = text.trim();
+    Ok((!prompt.is_empty()).then(|| prompt.to_owned()))
+}
+
+fn read_small_text(path: &Path) -> io::Result<String> {
+    const LIMIT: u64 = 16 * 1024;
+    const O_NONBLOCK: i32 = 0x800; // Opening a FIFO must not stall dictation.
+    let file = std::fs::OpenOptions::new().read(true).custom_flags(O_NONBLOCK).open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "not a regular file"));
+    }
+    let mut text = String::new();
+    file.take(LIMIT + 1).read_to_string(&mut text)?;
+    if text.len() as u64 > LIMIT || text.contains('\0') {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "expected UTF-8 text up to 16 KiB with no NUL bytes"));
+    }
+    Ok(text)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn prompt_config_is_optional_and_resolves_relative_to_itself() {
+        let dir = std::env::temp_dir().join(format!("vtd-prompt-test-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let config = dir.join("config");
+        assert_eq!(read_prompt(&config).unwrap(), None);
+        std::fs::write(&config, "# private settings\nprompt_file = custom terms.txt\n").unwrap();
+        let prompt_path = dir.join("custom terms.txt");
+        std::fs::write(&prompt_path, "  Quillon, Ada Lovelace\n").unwrap();
+        assert_eq!(read_prompt(&config).unwrap().as_deref(), Some("Quillon, Ada Lovelace"));
+        std::fs::write(&prompt_path, "\n ").unwrap();
+        assert_eq!(read_prompt(&config).unwrap(), None);
+        std::fs::write(&prompt_path, "a".repeat(16 * 1024 + 1)).unwrap();
+        assert!(read_prompt(&config).is_err());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 }

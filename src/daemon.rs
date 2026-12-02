@@ -1,6 +1,7 @@
-use crate::config::{Backend, Config};
+use crate::config::{self, Backend, Config};
 use crate::keyboard;
 use std::fs;
+use std::io::Write;
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::sync::mpsc;
@@ -113,30 +114,47 @@ unsafe fn libc_kill(pid: i32, sig: i32) {
 
 /// Transcribe via a local Phonon server on a Unix socket (OpenAI-compatible
 /// `/v1/audio/transcriptions`). Shells out to curl, like the rest of vtd.
-fn transcribe_phonon(socket: &PathBuf, wav_path: &PathBuf) -> Result<String, String> {
-    let output = Command::new("curl")
-        .arg("-sS").arg("--fail")
+fn transcribe_phonon(socket: &PathBuf, wav_path: &PathBuf, prompt: Option<&str>) -> Result<String, String> {
+    let mut command = Command::new("curl");
+    command
+        .args(["-q", "--noproxy", "*", "-sS", "--fail"])
         .arg("--max-time").arg("30")
         .arg("--unix-socket").arg(socket)
         .arg("http://localhost/v1/audio/transcriptions")
         .arg("-F").arg(format!("file=@{}", wav_path.display()))
         .arg("-F").arg("model=phonon-2")
-        .arg("-F").arg("response_format=text")
-        .output()
-        .map_err(|e| format!("failed to run curl: {e}"))?;
+        .arg("-F").arg("response_format=text");
+    let output = if let Some(prompt) = prompt {
+        let mut child = command.arg("-F").arg("hotwords=<-").stdin(Stdio::piped())
+            .stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()
+            .map_err(|e| format!("failed to run curl: {e}"))?;
+        let written = {
+            let mut input = child.stdin.take().expect("piped curl stdin");
+            // A newline also tells Phonon to keep a single multi-word term intact.
+            writeln!(input, "{prompt}")
+        };
+        let output = child.wait_with_output().map_err(|e| format!("curl wait failed: {e}"))?;
+        written.map_err(|e| format!("could not send the transcription prompt: {e}"))?;
+        output
+    } else {
+        command.output().map_err(|e| format!("failed to run curl: {e}"))?
+    };
     if !output.status.success() {
         return Err(format!("curl exited with {:?}: {}", output.status, String::from_utf8_lossy(&output.stderr).trim()));
     }
     Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
 }
 
-fn transcribe_whisper(cfg: &Config, wav_path: &PathBuf) -> Option<String> {
+fn transcribe_whisper(cfg: &Config, wav_path: &PathBuf, prompt: Option<&str>) -> Option<String> {
     let mut command = Command::new(&cfg.whisper_bin);
     command
         .arg("-m").arg(&cfg.whisper_model)
         .arg("-f").arg(wav_path)
         .arg("-nt") // no timestamps
         .arg("-np"); // no progress
+    if let Some(prompt) = prompt {
+        command.args(["--prompt", prompt]);
+    }
     if let Some(ld_path) = &cfg.whisper_ld_library_path {
         command.env("LD_LIBRARY_PATH", ld_path);
     }
@@ -159,9 +177,10 @@ fn transcribe_whisper(cfg: &Config, wav_path: &PathBuf) -> Option<String> {
 /// Transcribe a 16 kHz mono WAV with the configured backend (Phonon, falling back to
 /// whisper.cpp when it is the explicit backend or a build is installed).
 pub fn transcribe(cfg: &Config, wav_path: &PathBuf) -> Option<String> {
+    let prompt = config::transcription_prompt();
     let phonon = if cfg.backend == Backend::Phonon {
         let started = Instant::now();
-        match transcribe_phonon(&cfg.phonon_socket, wav_path) {
+        match transcribe_phonon(&cfg.phonon_socket, wav_path, prompt.as_deref()) {
             Ok(t) if !t.is_empty() => {
                 eprintln!("vtd: phonon transcribed in {:?}", started.elapsed());
                 Some(t)
@@ -182,7 +201,7 @@ pub fn transcribe(cfg: &Config, wav_path: &PathBuf) -> Option<String> {
     // and a whisper.cpp build happens to be installed.
     match phonon {
         Some(t) => Some(t),
-        None if cfg.backend == Backend::Whisper || cfg.whisper_bin.exists() => transcribe_whisper(cfg, wav_path),
+        None if cfg.backend == Backend::Whisper || cfg.whisper_bin.exists() => transcribe_whisper(cfg, wav_path, prompt.as_deref()),
         None => {
             eprintln!("vtd: no transcription (is vtd-phonon.service running? see `vtd status`)");
             None

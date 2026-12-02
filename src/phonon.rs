@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 /// Bump when the Containerfile, locks, or fetch script change so installs rebuild.
-pub const IMAGE: &str = "localhost/vtd-phonon:1";
+pub const IMAGE: &str = "localhost/vtd-phonon:2";
 pub const SERVER_UNIT: &str = "vtd-phonon.service";
 const CONTAINER: &str = "vtd-phonon";
 /// Socket directory mount; `%t` is systemd's runtime dir (`$XDG_RUNTIME_DIR`).

@@ -131,7 +131,7 @@ about what it pulls in and what that code can do.
 | What | From | Pinned by |
 |---|---|---|
 | Base image `python:3.12-slim-trixie` | Docker Hub | multi-arch index digest in [`phonon/Containerfile`](phonon/Containerfile) |
-| 40 Python packages (torch CPU, transformers, [`fermion-research`](https://pypi.org/project/fermion-research/) 0.2.7, …) | PyPI and the PyTorch CPU index | exact versions + sha256 of every acceptable wheel in [`phonon/requirements.lock`](phonon/requirements.lock) and [`phonon/requirements-torch.lock`](phonon/requirements-torch.lock); installed with `--require-hashes --only-binary=:all: --no-deps`, so no build scripts run and a substituted file fails the install |
+| 40 Python packages (torch CPU, transformers, [`fermion-research`](https://pypi.org/project/fermion-research/) 0.2.15, …) | PyPI and the PyTorch CPU index | exact versions + sha256 of every acceptable wheel in [`phonon/requirements.lock`](phonon/requirements.lock) and [`phonon/requirements-torch.lock`](phonon/requirements-torch.lock); installed with `--require-hashes --only-binary=:all: --no-deps`, so no build scripts run and a substituted file fails the install |
 | Phonon-2 model | Hugging Face `FermionResearch/Phonon-2` | commit revision and per-file sha256 in [`phonon/fetch_model.py`](phonon/fetch_model.py) |
 
 **Heavy mode (optional, `vtd install --heavy`)** downloads:
@@ -156,11 +156,9 @@ directory in `$XDG_RUNTIME_DIR`. It cannot reach the network or read your files.
 is downloaded only during `vtd install`, in a separate short-lived container.
 
 **One thing you should know:** Phonon's inference kernels are closed-source native libraries
-(`libphonon2_*.so`, shipped inside the `fermion-research` wheel). We reviewed them statically:
-they import only libc/libm/pthread functions (no sockets, file I/O, exec, or `dlopen`) and contain
-no inline `syscall` instructions. Combined with the sandbox above, they have no way to
-exfiltrate anything — but they are not auditable source. If that is not acceptable to you, use the
-whisper.cpp backend.
+(`libphonon2_*.so`, shipped inside the `fermion-research` wheel). Hash pinning fixes the downloaded
+bytes; the runtime sandbox is what restricts their network and filesystem access. If that is not
+acceptable to you, use the whisper.cpp backend.
 
 **Updating the pins** (maintainers): bump versions in `phonon/requirements.in`, run
 `scripts/update-phonon-lock.py` inside a container (instructions in the script), review the diff of
@@ -209,7 +207,32 @@ most distros).
 
 ## Configuration
 
-All configuration is environment variables. `vtd install` forwards them into the systemd unit
+### Custom transcription prompt
+
+Create `~/.config/vtd/config` (or `$XDG_CONFIG_HOME/vtd/config`) with:
+
+```ini
+prompt_file = prompt.txt
+```
+
+An absolute path also works; relative paths are resolved next to `config`. Put the prompt in that
+UTF-8 file. Both files are read for each transcription, so edits take effect without restarting.
+No prompt is used if the setting is absent or the file is blank. Invalid files are skipped with a
+warning. Existing Phonon users must rebuild VTD and rerun `vtd install` to get the hotword-capable
+backend.
+
+- **Phonon-2:** use up to 25 words or phrases, one per line or comma-separated, e.g.
+  `Ada Lovelace, Quillon`. It favors these spellings when the audio is close, but does not
+  guarantee them. It treats the file as vocabulary, not instructions.
+- **Whisper (including `--heavy`):** the file is passed as an initial transcription prompt.
+  Use example text that contains your terms and preferred formatting, not chatbot instructions.
+  Whisper's local process arguments contain the prompt while it runs; don't put secrets there.
+
+The prompt stays on the machine. Keep personal files outside your source checkout if you publish VTD.
+
+### Environment variables
+
+`vtd install` forwards the following environment variables into the systemd unit
 if they are set when you run it (except `VTD_PHONON_SOCKET`, which only applies to a foreground
 `vtd run`; the installed server always listens on the default socket):
 

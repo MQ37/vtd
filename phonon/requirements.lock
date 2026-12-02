@@ -10,8 +10,8 @@ cffi==2.1.1 \
     --hash=sha256:c1453022f490d2459a11819d83ad1d586e9ff65a12ac3e705ffebd46d3685dcf
 click==8.5.0 \
     --hash=sha256:255bc9599cf7748b4b1a446ccc735421bd08a2ae529a8b88597d3de5664ee360
-fermion-research==0.2.7 \
-    --hash=sha256:e018427004fd51f83739dca61524b9d91ff012288f778f5cf3791ab938c9b41d
+fermion-research==0.2.15 \
+    --hash=sha256:21ff7e5dfc6bba40850e82601c16224879f273ea9096a2274f95cec7e6e03ec8
 filelock==3.32.3 \
     --hash=sha256:7f0ca4bcc0e181c60dbbd8aa9ab5b120ebb99e4e064e83636340056f833a1f09
 fsspec==2026.7.0 \

@@ -127,8 +127,12 @@ pub fn transcribe(wav: &Path) -> Result<String, String> {
     if !gpu {
         eprintln!("vtd: no /dev/dri; the heavy model will run on the CPU and be very slow");
     }
-    let output = Command::new(podman)
-        .args(run_args(&model, wav, gpu))
+    let mut command = Command::new(podman);
+    command.args(run_args(&model, wav, gpu));
+    if let Some(prompt) = config::transcription_prompt() {
+        command.arg("--prompt").arg(prompt);
+    }
+    let output = command
         .stderr(Stdio::inherit())
         .output()
         .map_err(|e| format!("failed to run podman: {e}"))?;
