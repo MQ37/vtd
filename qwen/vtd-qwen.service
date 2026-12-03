@@ -1,0 +1,14 @@
+[Unit]
+Description=VTD Qwen3-ASR (offline llama.cpp Vulkan)
+
+[Service]
+RuntimeDirectory=vtd-qwen
+RuntimeDirectoryMode=0700
+ExecStartPre=/usr/bin/rm -f %t/vtd-qwen/asr.sock
+ExecStart=/usr/bin/podman run --name vtd-qwen --rm --pull=never --network=none --read-only --cap-drop=ALL --security-opt=no-new-privileges --userns=keep-id --group-add keep-groups --device /dev/dri/renderD128 --pids-limit=384 --memory=8g --cpus=8 --tmpfs /tmp:rw,noexec,size=32m -e HOME=/tmp -e MESA_SHADER_CACHE_DISABLE=true -v %h/.local/share/vtd/qwen/Qwen3-ASR-1.7B-Q8_0.gguf:/model/weights.gguf:ro -v %h/.local/share/vtd/qwen/mmproj-Qwen3-ASR-1.7B-Q8_0.gguf:/model/projector.gguf:ro -v %t/vtd-qwen:/sock:rw localhost/vtd-qwen:b12864 --host /sock/asr.sock --model /model/weights.gguf --mmproj /model/projector.gguf --alias qwen3-asr --ctx-size 4096 --parallel 1 --n-gpu-layers 99 --device Vulkan0 --threads 4 --temp 0 --no-webui --log-verbosity 2
+ExecStartPost=/usr/bin/curl -q --noproxy * --silent --show-error --fail --max-time 2 --retry 30 --retry-all-errors --retry-delay 1 --retry-max-time 35 --unix-socket %t/vtd-qwen/asr.sock --output /dev/null http://localhost/health
+ExecStop=-/usr/bin/podman stop --time 3 vtd-qwen
+Restart=on-failure
+RestartSec=3
+TimeoutStartSec=45
+TimeoutStopSec=15

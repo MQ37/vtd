@@ -38,10 +38,37 @@ const FORWARDED_ENV_VARS: &[&str] = &[
     "VTD_KEY_HOLD",
 ];
 
+const QWEN_UNIT: &str = "vtd-qwen.service";
+
 pub fn install(opts: &Options) {
     match opts.backend {
         Backend::Phonon => install_phonon(opts),
+        Backend::Qwen => install_qwen(opts),
         Backend::Whisper => install_whisper(opts),
+    }
+}
+
+fn install_qwen(opts: &Options) {
+    if !config::systemd_user_dir().join(QWEN_UNIT).is_file() {
+        eprintln!("vtd: configure {QWEN_UNIT} first (see README)");
+        std::process::exit(1);
+    }
+    // Keep an existing dictation unit intact if the Qwen server fails to start.
+    if opts.start && !(run_systemctl(&["daemon-reload"]) && run_systemctl(&["start", QWEN_UNIT])) {
+        std::process::exit(1);
+    }
+    let exe = current_exe();
+    let mut env_lines = String::from("Environment=VTD_BACKEND=qwen\n");
+    for key in FORWARDED_ENV_VARS.iter().chain(["VTD_QWEN_SOCKET"].iter()) {
+        if let Ok(value) = std::env::var(key) {
+            env_lines.push_str(&env_line(key, &value));
+        }
+    }
+    write_unit("vtd.service", &vtd_unit(&exe, &env_lines, Some(QWEN_UNIT)));
+    if opts.start && !(run_systemctl(&["daemon-reload"])
+        && run_systemctl(&["enable", "vtd.service"])
+        && run_systemctl(&["restart", "vtd.service"])) {
+        std::process::exit(1);
     }
 }
 
@@ -64,7 +91,7 @@ fn install_phonon(opts: &Options) {
     }
 
     write_unit(phonon::SERVER_UNIT, &phonon::server_unit(&podman));
-    write_unit("vtd.service", &vtd_unit(&exe, &env_lines, true));
+    write_unit("vtd.service", &vtd_unit(&exe, &env_lines, Some(phonon::SERVER_UNIT)));
 
     if opts.start {
         let mut ok = run_systemctl(&["daemon-reload"]);
@@ -107,12 +134,9 @@ fn write_unit(name: &str, content: &str) {
     println!("vtd: wrote {path:?}");
 }
 
-fn vtd_unit(exe: &Path, env_lines: &str, with_phonon: bool) -> String {
-    let (after, wants) = if with_phonon {
-        (" vtd-phonon.service", "Wants=vtd-phonon.service\n")
-    } else {
-        ("", "")
-    };
+fn vtd_unit(exe: &Path, env_lines: &str, server: Option<&str>) -> String {
+    let after = server.map(|unit| format!(" {unit}")).unwrap_or_default();
+    let wants = server.map(|unit| format!("Wants={unit}\n")).unwrap_or_default();
     format!(
         "[Unit]\n\
          Description=vtd push-to-talk voice dictation daemon\n\
@@ -204,7 +228,7 @@ fn install_whisper(opts: &Options) {
         let _ = std::fs::remove_file(&server_unit);
     }
 
-    write_unit("vtd.service", &vtd_unit(&exe, &env_lines, false));
+    write_unit("vtd.service", &vtd_unit(&exe, &env_lines, None));
     if opts.start {
         let ok = run_systemctl(&["daemon-reload"]) & run_systemctl(&["enable", "vtd.service"]) & run_systemctl(&["restart", "vtd.service"]);
         if !ok {
@@ -217,6 +241,11 @@ fn install_whisper(opts: &Options) {
 }
 
 pub fn uninstall(purge: bool) {
+    // The user's Qwen unit and model are provisioned separately; stop the unit
+    // without deleting their files.
+    if config::systemd_user_dir().join(QWEN_UNIT).is_file() {
+        run_systemctl(&["disable", "--now", QWEN_UNIT]);
+    }
     for unit in ["vtd.service", phonon::SERVER_UNIT] {
         run_systemctl(&["disable", "--now", unit]);
         let unit_path = config::systemd_user_dir().join(unit);
@@ -265,6 +294,9 @@ pub fn status() {
 
     println!();
     let _ = Command::new("systemctl").arg("--user").arg("status").arg(phonon::SERVER_UNIT).arg("vtd.service").arg("--no-pager").status();
+    if config::systemd_user_dir().join(QWEN_UNIT).is_file() {
+        let _ = Command::new("systemctl").args(["--user", "is-active", QWEN_UNIT]).status();
+    }
 }
 
 fn run_systemctl(args: &[&str]) -> bool {
@@ -295,10 +327,18 @@ mod tests {
 
     #[test]
     fn vtd_unit_orders_after_the_phonon_server() {
-        let unit = vtd_unit(Path::new("/opt/my vtd/vtd"), "Environment=\"VTD_BACKEND=phonon\"\n", true);
+        let unit = vtd_unit(Path::new("/opt/my vtd/vtd"), "Environment=\"VTD_BACKEND=phonon\"\n", Some(phonon::SERVER_UNIT));
         assert!(unit.contains("After=graphical-session.target pipewire.service vtd-phonon.service"));
         assert!(unit.contains("Wants=vtd-phonon.service"));
         assert!(unit.contains("ExecStart=\"/opt/my vtd/vtd\""));
-        assert!(!vtd_unit(Path::new("/x"), "", false).contains("vtd-phonon"));
+        assert!(!vtd_unit(Path::new("/x"), "", None).contains("vtd-phonon"));
+    }
+
+    #[test]
+    fn qwen_unit_does_not_depend_on_phonon() {
+        let unit = vtd_unit(Path::new("/vtd"), "Environment=VTD_BACKEND=qwen\n", Some(QWEN_UNIT));
+        assert!(unit.contains("After=graphical-session.target pipewire.service vtd-qwen.service"));
+        assert!(unit.contains("Wants=vtd-qwen.service"));
+        assert!(!unit.contains("phonon"));
     }
 }

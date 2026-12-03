@@ -1,2 +1,4 @@
 /target
 *.wav
+/qwen/llama.tar.gz
+/qwen/*.gguf

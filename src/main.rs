@@ -48,14 +48,10 @@ fn parse_install_flags(args: &[String]) -> install::Options {
                 if args[i] == "--model" {
                     opts.model = v.clone();
                 } else {
-                    opts.backend = match v.as_str() {
-                        "phonon" => config::Backend::Phonon,
-                        "whisper" => config::Backend::Whisper,
-                        other => {
-                            eprintln!("vtd: unknown backend {other:?} (expected \"phonon\" or \"whisper\")");
-                            std::process::exit(1);
-                        }
-                    };
+                    opts.backend = config::Backend::from_name(v).unwrap_or_else(|| {
+                        eprintln!("vtd: unknown backend {v:?} (expected phonon, qwen, or whisper)");
+                        std::process::exit(1);
+                    });
                 }
                 i += 1;
             }
@@ -77,10 +73,11 @@ fn print_help() {
          \n\
          Usage:\n\
          \x20 vtd [run]              Run the daemon in the foreground (default)\n\
-         \x20 vtd install [--backend phonon|whisper] [--model NAME] [--no-start]\n\
+         \x20 vtd install [--backend phonon|qwen|whisper] [--model NAME] [--no-start]\n\
          \x20                        Set up a backend and install vtd as a systemd --user service.\n\
          \x20                        phonon (default): build the sandboxed Phonon-2 image with podman,\n\
          \x20                        download the pinned model, install the server unit.\n\
+         \x20                        qwen: use a preconfigured local vtd-qwen.service (see README).\n\
          \x20                        whisper: download a whisper.cpp model (--model NAME, English and\n\
          \x20                        multilingual; needs a whisper.cpp build, see scripts/build-whisper.sh).\n\
          \x20 vtd install --heavy   Optional: add the slow, very accurate whisper large-v3 model (GPU, sandboxed\n\
@@ -96,7 +93,8 @@ fn print_help() {
          \x20 vtd status             Show backend, model and service status\n\
          \n\
          Configuration (environment variables):\n\
-         \x20 VTD_BACKEND            phonon (default) or whisper\n\
+         \x20 VTD_BACKEND            phonon (default), qwen, or whisper\n\
+         \x20 VTD_QWEN_SOCKET        Unix socket of llama.cpp (default: $XDG_RUNTIME_DIR/vtd-qwen/asr.sock)\n\
          \x20 VTD_KEYBOARD_DEVICE    /dev/input/eventN override (default: all physical keyboards)\n\
          \x20 VTD_TRIGGER_KEY        Linux key code to hold (default: 100 = KEY_RIGHTALT)\n\
          \x20 VTD_MIC_TARGET         PipeWire source target id/name (default: PipeWire default)\n\

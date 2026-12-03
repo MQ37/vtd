@@ -1,0 +1,6 @@
+FROM docker.io/library/debian:trixie-slim@sha256:ab3b3c8c5159eebfca4376430132d53c4d425f869c765ecbe47177a030da575d
+RUN apt-get update && apt-get install -y --no-install-recommends libvulkan1 mesa-vulkan-drivers libcurl4t64 libgomp1 && rm -rf /var/lib/apt/lists/*
+COPY llama.tar.gz /tmp/llama.tar.gz
+RUN echo '6a683ced94f085a81f85fbf323addf0a8bedef02fab8b965ed72db91a4a2e944  /tmp/llama.tar.gz' | sha256sum -c - && mkdir /opt/llama && tar --no-same-owner -xzf /tmp/llama.tar.gz -C /opt/llama --strip-components=1 && rm /tmp/llama.tar.gz
+ENV LD_LIBRARY_PATH=/opt/llama
+ENTRYPOINT ["/opt/llama/llama-server"]

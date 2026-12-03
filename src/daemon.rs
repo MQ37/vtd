@@ -112,9 +112,14 @@ unsafe fn libc_kill(pid: i32, sig: i32) {
     let _ = unsafe { kill(pid, sig) };
 }
 
-/// Transcribe via a local Phonon server on a Unix socket (OpenAI-compatible
+/// Transcribe via a local speech server on a Unix socket (OpenAI-compatible
 /// `/v1/audio/transcriptions`). Shells out to curl, like the rest of vtd.
-fn transcribe_phonon(socket: &PathBuf, wav_path: &PathBuf, prompt: Option<&str>) -> Result<String, String> {
+fn transcribe_server(socket: &PathBuf, wav_path: &PathBuf, prompt: Option<&str>, backend: Backend) -> Result<String, String> {
+    let (model, prompt_field, format) = match backend {
+        Backend::Phonon => ("model=phonon-2", "hotwords=<-", "response_format=text"),
+        Backend::Qwen => ("model=qwen3-asr", "prompt=<-", "response_format=json"),
+        Backend::Whisper => unreachable!("whisper is not a socket backend"),
+    };
     let mut command = Command::new("curl");
     command
         .args(["-q", "--noproxy", "*", "-sS", "--fail"])
@@ -122,16 +127,20 @@ fn transcribe_phonon(socket: &PathBuf, wav_path: &PathBuf, prompt: Option<&str>)
         .arg("--unix-socket").arg(socket)
         .arg("http://localhost/v1/audio/transcriptions")
         .arg("-F").arg(format!("file=@{}", wav_path.display()))
-        .arg("-F").arg("model=phonon-2")
-        .arg("-F").arg("response_format=text");
+        .arg("-F").arg(model)
+        .arg("-F").arg(format);
     let output = if let Some(prompt) = prompt {
-        let mut child = command.arg("-F").arg("hotwords=<-").stdin(Stdio::piped())
+        let mut child = command.arg("-F").arg(prompt_field).stdin(Stdio::piped())
             .stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()
             .map_err(|e| format!("failed to run curl: {e}"))?;
         let written = {
             let mut input = child.stdin.take().expect("piped curl stdin");
-            // A newline also tells Phonon to keep a single multi-word term intact.
-            writeln!(input, "{prompt}")
+            // A newline tells Phonon to keep a single multi-word term intact.
+            if backend == Backend::Phonon {
+                writeln!(input, "{prompt}")
+            } else {
+                input.write_all(prompt.as_bytes())
+            }
         };
         let output = child.wait_with_output().map_err(|e| format!("curl wait failed: {e}"))?;
         written.map_err(|e| format!("could not send the transcription prompt: {e}"))?;
@@ -142,7 +151,34 @@ fn transcribe_phonon(socket: &PathBuf, wav_path: &PathBuf, prompt: Option<&str>)
     if !output.status.success() {
         return Err(format!("curl exited with {:?}: {}", output.status, String::from_utf8_lossy(&output.stderr).trim()));
     }
-    Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
+    if backend == Backend::Qwen {
+        qwen_text(&output.stdout)
+    } else {
+        Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
+    }
+}
+
+fn qwen_text(body: &[u8]) -> Result<String, String> {
+    let json: serde_json::Value = serde_json::from_slice(body)
+        .map_err(|_| "invalid JSON transcription response".to_owned())?;
+    json.get("text").and_then(serde_json::Value::as_str)
+        .map(|s| s.trim().to_owned())
+        .ok_or_else(|| "missing text in transcription response".to_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::qwen_text;
+
+    #[test]
+    fn qwen_extracts_only_transcription_text() {
+        let body = br#"{"type":"transcript.text.done","text":" \"Code\"\n\u010cesky ","usage":{"output_tokens":5}}"#;
+        assert_eq!(qwen_text(body).unwrap(), "\"Code\"\nČesky");
+        assert_eq!(qwen_text(br#"{"text":""}"#).unwrap(), "");
+        assert!(qwen_text(br#"{"error":{"text":"not a transcript"}}"#).is_err());
+        assert!(qwen_text(br#"{"text":null}"#).is_err());
+        assert!(qwen_text(b"truncated").is_err());
+    }
 }
 
 fn transcribe_whisper(cfg: &Config, wav_path: &PathBuf, prompt: Option<&str>) -> Option<String> {
@@ -177,10 +213,24 @@ fn transcribe_whisper(cfg: &Config, wav_path: &PathBuf, prompt: Option<&str>) ->
 /// Transcribe a 16 kHz mono WAV with the configured backend (Phonon, falling back to
 /// whisper.cpp when it is the explicit backend or a build is installed).
 pub fn transcribe(cfg: &Config, wav_path: &PathBuf) -> Option<String> {
+    if cfg.backend == Backend::Qwen {
+        let started = Instant::now();
+        return match transcribe_server(&cfg.qwen_socket, wav_path, config::qwen_prompt().as_deref(), Backend::Qwen) {
+            Ok(text) if !text.is_empty() => {
+                eprintln!("vtd: qwen transcribed in {:?}", started.elapsed());
+                Some(text)
+            }
+            Ok(_) => None,
+            Err(error) => {
+                eprintln!("vtd: qwen failed: {error} (check vtd-qwen.service)");
+                None
+            }
+        };
+    }
     let prompt = config::transcription_prompt();
     let phonon = if cfg.backend == Backend::Phonon {
         let started = Instant::now();
-        match transcribe_phonon(&cfg.phonon_socket, wav_path, prompt.as_deref()) {
+        match transcribe_server(&cfg.phonon_socket, wav_path, prompt.as_deref(), Backend::Phonon) {
             Ok(t) if !t.is_empty() => {
                 eprintln!("vtd: phonon transcribed in {:?}", started.elapsed());
                 Some(t)

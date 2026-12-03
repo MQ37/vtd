@@ -5,7 +5,19 @@ use std::path::{Path, PathBuf};
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Backend {
     Phonon,
+    Qwen,
     Whisper,
+}
+
+impl Backend {
+    pub fn from_name(name: &str) -> Option<Self> {
+        match name {
+            "phonon" => Some(Self::Phonon),
+            "qwen" => Some(Self::Qwen),
+            "whisper" => Some(Self::Whisper),
+            _ => None,
+        }
+    }
 }
 
 pub struct Config {
@@ -16,21 +28,19 @@ pub struct Config {
     pub whisper_model: PathBuf,
     pub whisper_ld_library_path: Option<String>,
     pub phonon_socket: PathBuf,
+    pub qwen_socket: PathBuf,
     pub trigger_key: u16,
     pub key_delay_ms: u32,
     pub key_hold_ms: u32,
 }
 
-/// `VTD_BACKEND` (phonon unless set to whisper); also the default for `vtd install`.
+/// `VTD_BACKEND` (phonon unless explicitly set); also the default for `vtd install`.
 pub fn backend_from_env() -> Backend {
-    match std::env::var("VTD_BACKEND").as_deref() {
-        Ok("whisper") => Backend::Whisper,
-        Ok("phonon") | Err(_) => Backend::Phonon,
-        Ok(other) => {
-            eprintln!("vtd: unknown VTD_BACKEND {other:?} (expected \"phonon\" or \"whisper\")");
-            std::process::exit(1);
-        }
-    }
+    let Ok(value) = std::env::var("VTD_BACKEND") else { return Backend::Phonon };
+    Backend::from_name(&value).unwrap_or_else(|| {
+        eprintln!("vtd: unknown VTD_BACKEND {value:?} (expected phonon, qwen, or whisper)");
+        std::process::exit(1);
+    })
 }
 
 impl Config {
@@ -49,6 +59,8 @@ impl Config {
             phonon_socket: std::env::var("VTD_PHONON_SOCKET")
                 .map(PathBuf::from)
                 .unwrap_or_else(|_| default_phonon_socket()),
+            qwen_socket: std::env::var_os("VTD_QWEN_SOCKET").map(PathBuf::from)
+                .unwrap_or_else(default_qwen_socket),
             trigger_key: std::env::var("VTD_TRIGGER_KEY")
                 .ok()
                 .and_then(|v| v.parse().ok())
@@ -62,12 +74,19 @@ impl Config {
 /// Where the sandboxed Phonon server listens: `$XDG_RUNTIME_DIR/vtd/phonon.sock`
 /// (RAM-backed, owner-only), matching the systemd unit's `%t/vtd`.
 pub fn default_phonon_socket() -> PathBuf {
-    let runtime = std::env::var("XDG_RUNTIME_DIR").map(PathBuf::from).unwrap_or_else(|_| {
+    runtime_dir().join("vtd/phonon.sock")
+}
+
+pub fn default_qwen_socket() -> PathBuf {
+    runtime_dir().join("vtd-qwen/asr.sock")
+}
+
+fn runtime_dir() -> PathBuf {
+    std::env::var("XDG_RUNTIME_DIR").map(PathBuf::from).unwrap_or_else(|_| {
         use std::os::unix::fs::MetadataExt;
         let uid = std::fs::metadata("/proc/self").map(|m| m.uid()).unwrap_or(0);
         PathBuf::from(format!("/run/user/{uid}"))
-    });
-    runtime.join("vtd/phonon.sock")
+    })
 }
 
 /// ydotool's own defaults are 20 ms delay + 20 ms hold per key (~25 chars/s); these are
@@ -122,6 +141,22 @@ pub fn transcription_prompt() -> Option<String> {
         eprintln!("vtd: ignoring transcription prompt from {path:?}: {err}");
         None
     })
+}
+
+/// Keep Qwen's free-form context separate from the existing Phonon/Whisper prompt.
+pub fn qwen_prompt() -> Option<String> {
+    let path = config_home().join("vtd/qwen-prompt.txt");
+    match read_small_text(&path) {
+        Ok(text) => {
+            let prompt = text.trim();
+            (!prompt.is_empty()).then(|| prompt.to_owned())
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => transcription_prompt(),
+        Err(err) => {
+            eprintln!("vtd: ignoring Qwen transcription prompt from {path:?}: {err}");
+            None
+        }
+    }
 }
 
 fn read_prompt(config: &Path) -> io::Result<Option<String>> {

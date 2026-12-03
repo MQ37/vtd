@@ -224,6 +224,10 @@ backend.
 - **Phonon-2:** use up to 25 words or phrases, one per line or comma-separated, e.g.
   `Ada Lovelace, Quillon`. It favors these spellings when the audio is close, but does not
   guarantee them. It treats the file as vocabulary, not instructions.
+- **Qwen3-ASR:** put free-form background and exact names in `~/.config/vtd/qwen-prompt.txt`
+  (or under `$XDG_CONFIG_HOME/vtd`). When absent, VTD uses `prompt_file`; an empty Qwen file
+  disables context. Qwen uses the background as transcription context, not a rewrite rule.
+  See [the offline Qwen backend setup](qwen/README.md).
 - **Whisper (including `--heavy`):** the file is passed as an initial transcription prompt.
   Use example text that contains your terms and preferred formatting, not chatbot instructions.
   Whisper's local process arguments contain the prompt while it runs; don't put secrets there.
@@ -238,7 +242,8 @@ if they are set when you run it (except `VTD_PHONON_SOCKET`, which only applies 
 
 | Variable | Default | Purpose |
 |---|---|---|
-| `VTD_BACKEND` | `phonon` | `phonon` or `whisper` |
+| `VTD_BACKEND` | `phonon` | `phonon`, `qwen`, or `whisper` |
+| `VTD_QWEN_SOCKET` | `$XDG_RUNTIME_DIR/vtd-qwen/asr.sock` | Unix socket for a local llama.cpp speech server |
 | `VTD_KEYBOARD_DEVICE` | all physical keyboards | Optional single-device override (`/dev/input/eventN` or stable `/dev/input/by-id/…` path) |
 | `VTD_TRIGGER_KEY` | `100` (`KEY_RIGHTALT`) | Linux key code to hold |
 | `VTD_KEY_DELAY` | `5` | ms between typed keys (`ydotool type --key-delay`; ydotool's own default is 20) |
