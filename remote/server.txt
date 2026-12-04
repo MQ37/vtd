@@ -1,0 +1,103 @@
+"""Forced SSH command: bounded WAV in, transcript out; no TCP listener."""
+import fcntl
+import http.client
+import io
+import json
+import os
+from pathlib import Path
+import signal
+import socket
+import stat
+import sys
+import uuid
+import wave
+
+MAX_AUDIO = 4 * 1024 * 1024
+MAX_RESPONSE = 128 * 1024
+NEUTRAL_PROMPT = b'Transcribe the speech faithfully.'
+
+
+class Backend(http.client.HTTPConnection):
+    def __init__(self, path):
+        super().__init__('localhost', timeout=20)
+        self.path = str(path)
+
+    def connect(self):
+        self.sock = socket.socket(socket.AF_UNIX)
+        self.sock.settimeout(self.timeout)
+        self.sock.connect(self.path)
+
+
+def transcribe(audio, path, prompt):
+    with wave.open(io.BytesIO(audio), 'rb') as wav:
+        if (wav.getnchannels(), wav.getsampwidth(), wav.getframerate()) != (1, 2, 16000):
+            raise ValueError('expected 16 kHz mono PCM WAV')
+        frames = wav.getnframes()
+        if not 0 < frames <= 120 * 16000 or len(wav.readframes(frames)) != 2 * frames:
+            raise ValueError('invalid audio duration or truncated WAV')
+    boundary = uuid.uuid4().hex.encode()
+    body = (b'--' + boundary + b'\r\nContent-Disposition: form-data; name="file"; filename="speech.wav"\r\n'
+            b'Content-Type: audio/wav\r\n\r\n' + audio + b'\r\n')
+    for key, value in [(b'model', b'qwen3-asr'), (b'response_format', b'json'), (b'prompt', prompt)]:
+        if value:
+            body += b'--' + boundary + b'\r\nContent-Disposition: form-data; name="' + key + b'"\r\n\r\n' + value + b'\r\n'
+    body += b'--' + boundary + b'--\r\n'
+    conn = Backend(path)
+    try:
+        conn.request('POST', '/v1/audio/transcriptions', body,
+                     {'Content-Type': 'multipart/form-data; boundary=' + boundary.decode()})
+        response = conn.getresponse()
+        payload = response.read(MAX_RESPONSE + 1)
+    finally:
+        conn.close()
+    if response.status != 200 or len(payload) > MAX_RESPONSE:
+        raise ValueError('backend response rejected')
+    text = json.loads(payload)['text']
+    if not isinstance(text, str) or '\x00' in text or any(ord(c) < 32 and c not in '\n\t' for c in text):
+        raise ValueError('invalid transcript')
+    return text.strip()
+
+
+def transcribe_dictation(audio, path, prompt):
+    primary = prompt or NEUTRAL_PROMPT
+    text = transcribe(audio, path, primary)
+    if not text and primary != NEUTRAL_PROMPT:
+        # Preserve glossary-biased results. An empty decode gets one bounded
+        # retry; a neutral prompt avoids the prompt-free silence artifacts.
+        text = transcribe(audio, path, NEUTRAL_PROMPT)
+    return text
+
+
+def main():
+    # The key separately enforces source and denies all SSH forwarding.
+    if len(sys.argv) != 3 or os.environ.get('SSH_ORIGINAL_COMMAND') != 'vtd-transcribe':
+        raise ValueError('not the transcription command')
+    peer, _, destination, _ = os.environ.get('SSH_CONNECTION', '').split()
+    if (peer, destination) != tuple(sys.argv[1:]):
+        raise ValueError('not the configured Tailscale path')
+    runtime = Path('/run/user') / str(os.getuid())
+    st = runtime.stat()
+    if st.st_uid != os.getuid() or stat.S_IMODE(st.st_mode) != 0o700:
+        raise ValueError('unsafe runtime directory')
+    signal.alarm(28)
+    lock_fd = os.open(runtime / 'vtd-remote.lock', os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+    with os.fdopen(lock_fd, 'wb') as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        audio = sys.stdin.buffer.read(MAX_AUDIO + 1)
+        if not audio or len(audio) > MAX_AUDIO:
+            raise ValueError('invalid input size')
+        try:
+            with (Path.home() / '.config/vtd/qwen-prompt.txt').open('rb') as f:
+                prompt = f.read(16385)
+        except FileNotFoundError:
+            prompt = b''
+        if len(prompt) > 16384 or b'\x00' in prompt:
+            raise ValueError('invalid local prompt')
+        print(transcribe_dictation(audio, runtime / 'vtd-qwen/asr.sock', prompt.strip()))
+
+
+if __name__ == '__main__':
+    try:
+        main()
+    except (OSError, ValueError, KeyError, EOFError, wave.Error, http.client.HTTPException):
+        sys.exit('vtd: remote transcription unavailable or request rejected')

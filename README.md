@@ -207,6 +207,9 @@ most distros).
 
 ## Configuration
 
+For dictation on a lightweight Omarchy laptop with inference on another machine, see
+[remote dictation over Tailscale SSH](remote/README.md).
+
 ### Custom transcription prompt
 
 Create `~/.config/vtd/config` (or `$XDG_CONFIG_HOME/vtd/config`) with:

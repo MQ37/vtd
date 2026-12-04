@@ -1,0 +1,15 @@
+[Unit]
+Description=VTD remote dictation client (Hyprland)
+PartOf=graphical-session.target
+
+[Service]
+ExecStart=/usr/bin/python3 -I -S %h/.local/lib/vtd-remote/client.py serve
+RuntimeDirectory=vtd-remote-client
+RuntimeDirectoryMode=0700
+UMask=0077
+Restart=on-failure
+RestartSec=2
+NoNewPrivileges=yes
+
+[Install]
+WantedBy=graphical-session.target

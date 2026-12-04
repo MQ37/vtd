@@ -1,0 +1,153 @@
+"""Hyprland VTD client. Capture and type on the Surface; infer over SSH."""
+import array
+import io
+import json
+import os
+from pathlib import Path
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+import wave
+
+RUNTIME = Path(os.environ['XDG_RUNTIME_DIR']) / 'vtd-remote-client'
+SSH_CONFIG = Path.home() / '.config/vtd/remote-ssh.conf'
+SSH = '/usr/bin/ssh'
+ALIAS = 'vtd-transcription'
+CAPTURE_CHANNEL = os.environ.get('VTD_REMOTE_CAPTURE_CHANNEL', 'mono')
+
+
+def unlocked():
+    try:
+        p = subprocess.run(['/usr/bin/hyprctl', 'locked'], capture_output=True, timeout=2, check=True)
+        return p.stdout.strip() == b'false'
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
+def focused_window():
+    p = subprocess.run(['/usr/bin/hyprctl', '-j', 'activewindow'], capture_output=True, timeout=2, check=True)
+    return json.loads(p.stdout).get('address')
+
+
+def prepare_audio(path, channel):
+    channels = 1 if channel == 'mono' else 2
+    with wave.open(str(path), 'rb') as wav:
+        frames = wav.getnframes()
+        if (wav.getnchannels(), wav.getsampwidth(), wav.getframerate()) != (channels, 2, 16000):
+            raise ValueError('unexpected capture format')
+        if not 0 < frames <= 120 * 16000:
+            raise ValueError('unexpected capture duration')
+        samples = array.array('h', wav.readframes(frames))
+    if len(samples) != frames * channels:
+        raise ValueError('truncated capture')
+    if channel != 'mono':
+        samples = samples[0 if channel == 'left' else 1::2]
+    peak = max(map(abs, samples))
+    print(f'vtd: captured {len(samples)} samples ({channel}), peak {peak}/32768', file=sys.stderr)
+    out = io.BytesIO()
+    with wave.open(out, 'wb') as wav:
+        wav.setparams((1, 2, 16000, 0, 'NONE', 'not compressed'))
+        wav.writeframes(samples.tobytes())
+    return out.getvalue()
+
+
+def serve():
+    if CAPTURE_CHANNEL not in ('mono', 'left', 'right'):
+        sys.exit('vtd: VTD_REMOTE_CAPTURE_CHANNEL must be mono, left, or right')
+    recorder = None
+    recording = None
+    started = 0
+    path = RUNTIME / 'control.sock'
+    path.unlink(missing_ok=True)
+    with socket.socket(socket.AF_UNIX) as control:
+        control.bind(str(path))
+        os.chmod(path, 0o600)
+        control.listen(4)
+        control.settimeout(0.5)
+        try:
+            while True:
+                if recorder is not None and time.monotonic() - started > 115:
+                    recorder.kill()
+                    recorder.wait()
+                    recording.unlink(missing_ok=True)
+                    recorder = None
+                try:
+                    conn, _ = control.accept()
+                except TimeoutError:
+                    continue
+                with conn:
+                    conn.settimeout(1)
+                    action = conn.recv(32)
+                if action == b'start' and recorder is None:
+                    if not unlocked():
+                        continue
+                    with tempfile.NamedTemporaryFile(dir=RUNTIME, suffix='.wav', delete=False) as f:
+                        recording = Path(f.name)
+                    started = time.monotonic()
+                    channels = '1' if CAPTURE_CHANNEL == 'mono' else '2'
+                    recorder = subprocess.Popen(['/usr/bin/pw-record', '--rate', '16000', '--channels', channels,
+                                                 '--format', 's16', str(recording)], stdin=subprocess.DEVNULL,
+                                                stdout=subprocess.DEVNULL)
+                    print('vtd: recording started', file=sys.stderr)
+                elif action == b'stop' and recorder is not None:
+                    elapsed = time.monotonic() - started
+                    print(f'vtd: recording stopped ({elapsed:.2f}s)', file=sys.stderr)
+                    try:
+                        recorder.terminate()
+                        recorder.wait(timeout=2)
+                        recorder = None
+                        if elapsed >= 0.3 and unlocked():
+                            window = focused_window()
+                            audio = prepare_audio(recording, CAPTURE_CHANNEL)
+                            result = subprocess.run([SSH, '-F', str(SSH_CONFIG), '-T', ALIAS, 'vtd-transcribe'], input=audio,
+                                                    stdout=subprocess.PIPE, timeout=32, check=True)
+                            text = result.stdout.decode().strip()
+                            if text and window and unlocked() and window == focused_window():
+                                # Single-line dictation: never turn backend control characters into keys.
+                                text = ' '.join(text.split())
+                                subprocess.run(['/usr/bin/wtype', '-'], input=text.encode(), timeout=10, check=True)
+                                print('vtd: transcript inserted', file=sys.stderr)
+                            elif text:
+                                print('vtd: focus changed; transcript not inserted', file=sys.stderr)
+                            else:
+                                print('vtd: backend returned no speech', file=sys.stderr)
+                    except (OSError, ValueError, wave.Error, EOFError, subprocess.SubprocessError) as error:
+                        print(f'vtd: remote dictation failed ({type(error).__name__})', file=sys.stderr)
+                    finally:
+                        if recorder is not None:
+                            recorder.kill()
+                            recorder.wait()
+                            recorder = None
+                        recording.unlink(missing_ok=True)
+                        recording = None
+                        # Discard key events queued while transcription was busy.
+                        control.setblocking(False)
+                        try:
+                            while True:
+                                queued, _ = control.accept()
+                                queued.close()
+                        except BlockingIOError:
+                            pass
+                        finally:
+                            control.settimeout(0.5)
+        finally:
+            if recorder is not None:
+                recorder.kill()
+                recorder.wait()
+            if recording is not None:
+                recording.unlink(missing_ok=True)
+            path.unlink(missing_ok=True)
+
+
+if __name__ == '__main__':
+    if sys.argv[1:] == ['serve']:
+        serve()
+    elif len(sys.argv) == 2 and sys.argv[1] in ('start', 'stop'):
+        with socket.socket(socket.AF_UNIX) as conn:
+            conn.settimeout(1)
+            conn.connect(str(RUNTIME / 'control.sock'))
+            conn.sendall(sys.argv[1].encode())
+    else:
+        sys.exit('usage: vtd-remote-client serve|start|stop')
