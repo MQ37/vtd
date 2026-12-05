@@ -89,10 +89,9 @@ fn runtime_dir() -> PathBuf {
     })
 }
 
-/// ydotool's own defaults are 20 ms delay + 20 ms hold per key (~25 chars/s); these are
-/// ~4x faster while staying conservative enough for terminals, browsers and Electron apps.
-const DEFAULT_KEY_DELAY_MS: u32 = 5;
-const DEFAULT_KEY_HOLD_MS: u32 = 5;
+// Keep a nonzero hold and gap so applications can process distinct key events.
+const DEFAULT_KEY_DELAY_MS: u32 = 1;
+const DEFAULT_KEY_HOLD_MS: u32 = 2;
 
 fn env_u32(name: &str, default: u32) -> u32 {
     match std::env::var(name) {

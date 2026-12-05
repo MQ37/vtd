@@ -177,7 +177,10 @@ the lock files, bump `IMAGE` in `src/phonon.rs`, and re-run `vtd install`.
 4. The recording is POSTed (via `curl`) to the Phonon server on its Unix socket
    (`/v1/audio/transcriptions`, OpenAI-compatible). With the whisper backend it is passed to
    `whisper-cli` instead.
-5. The resulting text is typed into whatever's focused via `ydotool type` (5 ms delay + 5 ms hold per key by default; lower `VTD_KEY_DELAY`/`VTD_KEY_HOLD` for more speed, raise them if an app drops characters).
+5. The resulting text is typed into the focused field via `ydotool type` (1 ms
+   between keys and a 2 ms key hold by default). If an app drops characters,
+   try `VTD_KEY_DELAY=2` and `VTD_KEY_HOLD=5`. The remote Omarchy client uses
+   `wtype` and is unaffected by these settings.
 
 vtd itself is one Rust binary with zero crates; it shells out to `pw-record`, `curl`, `ydotool`,
 `systemctl` and (for `vtd transcribe`) `ffmpeg`.
@@ -249,8 +252,8 @@ if they are set when you run it (except `VTD_PHONON_SOCKET`, which only applies 
 | `VTD_QWEN_SOCKET` | `$XDG_RUNTIME_DIR/vtd-qwen/asr.sock` | Unix socket for a local llama.cpp speech server |
 | `VTD_KEYBOARD_DEVICE` | all physical keyboards | Optional single-device override (`/dev/input/eventN` or stable `/dev/input/by-id/…` path) |
 | `VTD_TRIGGER_KEY` | `100` (`KEY_RIGHTALT`) | Linux key code to hold |
-| `VTD_KEY_DELAY` | `5` | ms between typed keys (`ydotool type --key-delay`; ydotool's own default is 20) |
-| `VTD_KEY_HOLD` | `5` | ms each key is held (`ydotool type --key-hold`; ydotool's own default is 20) |
+| `VTD_KEY_DELAY` | `1` | ms between typed keys (`ydotool type --key-delay`; ydotool's own default is 20) |
+| `VTD_KEY_HOLD` | `2` | ms each key is held (`ydotool type --key-hold`; ydotool's own default is 20) |
 | `VTD_MIC_TARGET` | PipeWire default | PipeWire source target id/name |
 | `VTD_PHONON_SOCKET` | `$XDG_RUNTIME_DIR/vtd/phonon.sock` | Unix socket of the Phonon server |
 | `VTD_WHISPER_BIN` | `~/.local/share/vtd/whisper.cpp/build/bin/whisper-cli` | whisper-cli (backend, or fallback) |
