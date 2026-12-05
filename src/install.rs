@@ -59,7 +59,7 @@ fn install_qwen(opts: &Options) {
     }
     let exe = current_exe();
     let mut env_lines = String::from("Environment=VTD_BACKEND=qwen\n");
-    for key in FORWARDED_ENV_VARS.iter().chain(["VTD_QWEN_SOCKET"].iter()) {
+    for key in FORWARDED_ENV_VARS.iter().chain(["VTD_QWEN_SOCKET", "VTD_LIVE_PREVIEW"].iter()) {
         if let Ok(value) = std::env::var(key) {
             env_lines.push_str(&env_line(key, &value));
         }

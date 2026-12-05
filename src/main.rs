@@ -4,6 +4,7 @@ mod heavy;
 mod install;
 mod keyboard;
 mod phonon;
+mod live;
 mod transcribe;
 
 fn main() {
@@ -95,6 +96,7 @@ fn print_help() {
          Configuration (environment variables):\n\
          \x20 VTD_BACKEND            phonon (default), qwen, or whisper\n\
          \x20 VTD_QWEN_SOCKET        Unix socket of llama.cpp (default: $XDG_RUNTIME_DIR/vtd-qwen/asr.sock)\n\
+         \x20 VTD_LIVE_PREVIEW      Set to 1 for live Qwen dictation and an X11/XWayland preview\n\
          \x20 VTD_KEYBOARD_DEVICE    /dev/input/eventN override (default: all physical keyboards)\n\
          \x20 VTD_TRIGGER_KEY        Linux key code to hold (default: 100 = KEY_RIGHTALT)\n\
          \x20 VTD_MIC_TARGET         PipeWire source target id/name (default: PipeWire default)\n\

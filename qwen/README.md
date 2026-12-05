@@ -16,3 +16,16 @@ Qwen accepts a free-form transcription context in the system turn. Use a llama.c
 To roll back, restore `vtd.service`, reload systemd, restart VTD, and stop `vtd-qwen.service`. If Phonon was previously enabled and you disabled it, re-enable it. The optional Whisper `--heavy` mode is unchanged.
 
 For one-off files use `VTD_BACKEND=qwen vtd transcribe FILE`. Put your private background and vocabulary in `~/.config/vtd/qwen-prompt.txt`. It is read per recording and is not sent to any external service. For example: “This is software dictation. Quillon is our build tool. Ada Lovelace is a person’s name. Only transcribe spoken words.” Context can fix an ambiguous name or bias a real homophone incorrectly; test both before relying on it.
+
+## Live dictation preview (opt-in)
+
+Set `VTD_LIVE_PREVIEW=1` for the **local** VTD daemon. On Debian/Ubuntu the
+preview uses `python3-gi`, `gir1.2-gtk-3.0`, and an X11 or XWayland display.
+It shows a draft while Right Alt is held and types the final text only on
+release, without submitting it. Qwen processes up to 12 seconds at a time,
+preferring quieter cuts, and the final pass can revise the current draft.
+Capture is limited to 120 seconds. Speech and draft text are not journaled;
+the finalized dictation is passed to the typing tool on stdin, not in arguments.
+The experimental preview does not apply to the Surface SSH client or file
+transcription. Set `VTD_LIVE_PREVIEW=0` and restart `vtd.service` to return to
+one decode per recording.

@@ -10,12 +10,22 @@ use std::time::{Duration, Instant};
 const RELEASE_DEBOUNCE: Duration = Duration::from_millis(500);
 const MIN_RECORDING: Duration = Duration::from_millis(300);
 
+enum Recording {
+    Batch(Child, PathBuf),
+    Live(crate::live::Recording),
+}
+
 enum Msg {
-    KeyPulse,
+    KeyPulse(Instant),
     Tick,
 }
 
 pub fn run(cfg: Config) {
+    let live_enabled = cfg.backend == Backend::Qwen
+        && std::env::var("VTD_LIVE_PREVIEW").as_deref() == Ok("1");
+    if live_enabled {
+        eprintln!("vtd: live Qwen preview enabled");
+    }
     let keyboard_device = cfg.keyboard_device.clone();
 
     eprintln!(
@@ -29,7 +39,7 @@ pub fn run(cfg: Config) {
     let trigger_key = cfg.trigger_key;
     std::thread::spawn(move || {
         keyboard::watch(keyboard_device, trigger_key, || {
-            let _ = reader_tx.send(Msg::KeyPulse);
+            let _ = reader_tx.send(Msg::KeyPulse(Instant::now()));
         });
     });
 
@@ -43,18 +53,33 @@ pub fn run(cfg: Config) {
     });
     drop(tx);
 
-    let mut recording: Option<(Child, PathBuf, Instant)> = None;
+    let mut recording = None;
+    let mut ignore_before = Instant::now();
     let mut last_pulse: Option<Instant> = None;
 
     for msg in rx {
         match msg {
-            Msg::KeyPulse => {
-                last_pulse = Some(Instant::now());
+            Msg::KeyPulse(at) => {
+                if live_enabled && at < ignore_before {
+                    continue;
+                }
+                last_pulse = Some(at);
                 if recording.is_none() {
-                    match start_recording(cfg.mic_target.as_deref()) {
-                        Ok((child, path)) => {
-                            eprintln!("vtd: recording started -> {:?}", path);
-                            recording = Some((child, path, Instant::now()));
+                    let start = || {
+                        if live_enabled {
+                            let command = recorder_command(cfg.mic_target.as_deref());
+                            match crate::live::Recording::start(command, cfg.qwen_socket.clone(), config::qwen_prompt()) {
+                                Ok(live) => return Ok(Recording::Live(live)),
+                                Err(error) => eprintln!("vtd: live capture unavailable, using batch: {error}"),
+                            }
+                        }
+                        start_recording(cfg.mic_target.as_deref())
+                            .map(|(child, path)| Recording::Batch(child, path))
+                    };
+                    match start() {
+                        Ok(active) => {
+                            eprintln!("vtd: recording started");
+                            recording = Some((active, Instant::now()));
                         }
                         Err(e) => eprintln!("vtd: failed to start recording: {e}"),
                     }
@@ -66,18 +91,31 @@ pub fn run(cfg: Config) {
                     _ => false,
                 };
                 if should_stop {
-                    if let Some((child, path, started)) = recording.take() {
+                    if let Some((active, started)) = recording.take() {
                         let duration = started.elapsed();
-                        stop_recording(child);
                         last_pulse = None;
-                        if duration < MIN_RECORDING {
-                            eprintln!("vtd: recording too short ({:?}), discarding", duration);
-                            let _ = fs::remove_file(&path);
-                            continue;
+                        match active {
+                            Recording::Batch(child, path) => {
+                                stop_recording(child);
+                                if duration >= MIN_RECORDING {
+                                    if let Some(text) = transcribe(&cfg, &path) {
+                                        type_text(&cfg, &text);
+                                    }
+                                }
+                                let _ = fs::remove_file(&path);
+                            }
+                            Recording::Live(live) => match live.finish(stop_recording) {
+                                Ok(text) if !text.is_empty() => {
+                                    let line = text.split_whitespace().collect::<Vec<_>>().join(" ");
+                                    if !line.chars().any(char::is_control) {
+                                        type_text(&cfg, &line);
+                                    }
+                                }
+                                Ok(_) => {}
+                                Err(error) => eprintln!("vtd: live transcription failed: {error}"),
+                            },
                         }
-                        eprintln!("vtd: recording stopped, duration={:?}", duration);
-                        process_and_type(&cfg, &path);
-                        let _ = fs::remove_file(&path);
+                        ignore_before = Instant::now();
                     }
                 }
             }
@@ -85,15 +123,19 @@ pub fn run(cfg: Config) {
     }
 }
 
-fn start_recording(mic_target: Option<&str>) -> std::io::Result<(Child, PathBuf)> {
-    let path = std::env::temp_dir().join(format!("vtd-{}.wav", std::process::id()));
+fn recorder_command(mic_target: Option<&str>) -> Command {
     let mut cmd = Command::new("pw-record");
-    cmd.arg("--rate").arg("16000").arg("--channels").arg("1");
+    cmd.args(["--rate", "16000", "--channels", "1"]).stderr(Stdio::null());
     if let Some(t) = mic_target {
         cmd.arg("--target").arg(t);
     }
-    cmd.arg(&path);
-    cmd.stdout(Stdio::null()).stderr(Stdio::null());
+    cmd
+}
+
+fn start_recording(mic_target: Option<&str>) -> std::io::Result<(Child, PathBuf)> {
+    let path = std::env::temp_dir().join(format!("vtd-{}.wav", std::process::id()));
+    let mut cmd = recorder_command(mic_target);
+    cmd.arg(&path).stdout(Stdio::null());
     let child = cmd.spawn()?;
     Ok((child, path))
 }
@@ -114,7 +156,7 @@ unsafe fn libc_kill(pid: i32, sig: i32) {
 
 /// Transcribe via a local speech server on a Unix socket (OpenAI-compatible
 /// `/v1/audio/transcriptions`). Shells out to curl, like the rest of vtd.
-fn transcribe_server(socket: &PathBuf, wav_path: &PathBuf, prompt: Option<&str>, backend: Backend) -> Result<String, String> {
+fn transcribe_server(socket: &PathBuf, wav_path: &PathBuf, prompt: Option<&str>, backend: Backend, timeout: &str) -> Result<String, String> {
     let (model, prompt_field, format) = match backend {
         Backend::Phonon => ("model=phonon-2", "hotwords=<-", "response_format=text"),
         Backend::Qwen => ("model=qwen3-asr", "prompt=<-", "response_format=json"),
@@ -123,7 +165,7 @@ fn transcribe_server(socket: &PathBuf, wav_path: &PathBuf, prompt: Option<&str>,
     let mut command = Command::new("curl");
     command
         .args(["-q", "--noproxy", "*", "-sS", "--fail"])
-        .arg("--max-time").arg("30")
+        .arg("--max-time").arg(timeout)
         .arg("--unix-socket").arg(socket)
         .arg("http://localhost/v1/audio/transcriptions")
         .arg("-F").arg(format!("file=@{}", wav_path.display()))
@@ -149,12 +191,23 @@ fn transcribe_server(socket: &PathBuf, wav_path: &PathBuf, prompt: Option<&str>,
         command.output().map_err(|e| format!("failed to run curl: {e}"))?
     };
     if !output.status.success() {
-        return Err(format!("curl exited with {:?}: {}", output.status, String::from_utf8_lossy(&output.stderr).trim()));
+        return Err(format!("curl exited with {:?}", output.status));
     }
     if backend == Backend::Qwen {
         qwen_text(&output.stdout)
     } else {
         Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
+    }
+}
+
+pub(crate) fn transcribe_qwen_clip(socket: &PathBuf, path: &PathBuf, prompt: &str, final_segment: bool) -> Result<String, String> {
+    const NEUTRAL: &str = "Transcribe the speech faithfully.";
+    let timeout = if final_segment { "20" } else { "2" };
+    let text = transcribe_server(socket, path, Some(prompt), Backend::Qwen, timeout)?;
+    if final_segment && text.is_empty() && prompt != NEUTRAL {
+        transcribe_server(socket, path, Some(NEUTRAL), Backend::Qwen, timeout)
+    } else {
+        Ok(text)
     }
 }
 
@@ -178,6 +231,18 @@ mod tests {
         assert!(qwen_text(br#"{"error":{"text":"not a transcript"}}"#).is_err());
         assert!(qwen_text(br#"{"text":null}"#).is_err());
         assert!(qwen_text(b"truncated").is_err());
+    }
+
+    #[test]
+    fn typing_tool_receives_literal_transcript_only_on_stdin() {
+        let mut tool = std::process::Command::new("/bin/sh");
+        tool.args(["-ec", r#"
+            [ "$#" -eq 7 ]
+            [ "$*" = "type --key-delay 2 --key-hold 5 --file -" ]
+            [ "$(cat)" = 'Česky — literal \n and \t' ]
+        "#, "vtd-test"]);
+        let status = super::run_typing_tool(tool, 2, 5, r"Česky — literal \n and \t").unwrap();
+        assert!(status.success());
     }
 }
 
@@ -215,7 +280,7 @@ fn transcribe_whisper(cfg: &Config, wav_path: &PathBuf, prompt: Option<&str>) ->
 pub fn transcribe(cfg: &Config, wav_path: &PathBuf) -> Option<String> {
     if cfg.backend == Backend::Qwen {
         let started = Instant::now();
-        return match transcribe_server(&cfg.qwen_socket, wav_path, config::qwen_prompt().as_deref(), Backend::Qwen) {
+        return match transcribe_server(&cfg.qwen_socket, wav_path, config::qwen_prompt().as_deref(), Backend::Qwen, "30") {
             Ok(text) if !text.is_empty() => {
                 eprintln!("vtd: qwen transcribed in {:?}", started.elapsed());
                 Some(text)
@@ -230,7 +295,7 @@ pub fn transcribe(cfg: &Config, wav_path: &PathBuf) -> Option<String> {
     let prompt = config::transcription_prompt();
     let phonon = if cfg.backend == Backend::Phonon {
         let started = Instant::now();
-        match transcribe_server(&cfg.phonon_socket, wav_path, prompt.as_deref(), Backend::Phonon) {
+        match transcribe_server(&cfg.phonon_socket, wav_path, prompt.as_deref(), Backend::Phonon, "30") {
             Ok(t) if !t.is_empty() => {
                 eprintln!("vtd: phonon transcribed in {:?}", started.elapsed());
                 Some(t)
@@ -259,26 +324,34 @@ pub fn transcribe(cfg: &Config, wav_path: &PathBuf) -> Option<String> {
     }
 }
 
-fn process_and_type(cfg: &Config, wav_path: &PathBuf) {
-    let Some(text) = transcribe(cfg, wav_path) else { return };
-    let text = text.as_str();
+fn type_text(cfg: &Config, text: &str) {
     if text.is_empty() {
-        eprintln!("vtd: empty transcription, nothing to type");
         return;
     }
-    eprintln!("vtd: transcribed: {text:?}");
 
-    let status = Command::new("ydotool")
-        .arg("type")
-        .arg("--key-delay").arg(cfg.key_delay_ms.to_string())
-        .arg("--key-hold").arg(cfg.key_hold_ms.to_string())
-        .arg("--")
-        .arg(text)
-        .status();
+    let status = run_typing_tool(Command::new("ydotool"), cfg.key_delay_ms, cfg.key_hold_ms, text);
 
     match status {
         Ok(s) if s.success() => {}
         Ok(s) => eprintln!("vtd: ydotool exited with {:?}", s),
         Err(e) => eprintln!("vtd: failed to run ydotool: {e}"),
     }
+}
+
+fn run_typing_tool(
+    mut tool: Command,
+    delay: u32,
+    hold: u32,
+    text: &str,
+) -> std::io::Result<std::process::ExitStatus> {
+    let mut child = tool.arg("type")
+        .arg("--key-delay").arg(delay.to_string())
+        .arg("--key-hold").arg(hold.to_string())
+        .args(["--file", "-"])
+        .stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null())
+        .spawn()?;
+    // Stdin keeps dictation out of process arguments and types backslashes literally.
+    let written = child.stdin.take().unwrap().write_all(text.as_bytes());
+    let status = child.wait()?;
+    written.map(|()| status)
 }
