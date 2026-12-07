@@ -1,0 +1,101 @@
+import io
+from pathlib import Path
+import queue
+import tempfile
+import runpy
+import socket
+import threading
+import unittest
+import wave
+
+ROOT = Path(__file__).parent
+server = runpy.run_path(str(ROOT / 'server.txt'))
+client = runpy.run_path(str(ROOT / 'client.txt'))
+RATE = 32000
+SPEECH = b'\x00\x10' * 16000
+
+
+class LiveTest(unittest.TestCase):
+    def test_draft_arrives_before_eof_and_finish_revises_it(self):
+        events = queue.Queue()
+        requests = []
+
+        def decode(wav, final):
+            with wave.open(io.BytesIO(wav)) as reader:
+                requests.append((reader.getnframes(), final))
+            return 'cloud code' if not final else 'Claude Code'
+
+        writer, reader = socket.socketpair()
+        with writer, reader, reader.makefile('rb') as stream:
+            worker = threading.Thread(target=server['stream_dictation'], args=(stream, decode, events.put), daemon=True)
+            worker.start()
+            writer.sendall(SPEECH * 2)
+            self.assertEqual(events.get(timeout=2), ('draft', 'cloud code'))
+            writer.sendall(SPEECH)
+            writer.shutdown(socket.SHUT_WR)
+            self.assertEqual(events.get(timeout=2), ('final', 'Claude Code'))
+            worker.join(timeout=2)
+            self.assertFalse(worker.is_alive())
+        self.assertEqual(requests, [(32000, False), (48000, True)])
+
+    def test_long_capture_is_decoded_in_bounded_segments_without_losing_samples(self):
+        samples = []
+        events = []
+
+        def decode(wav, final):
+            with wave.open(io.BytesIO(wav)) as reader:
+                if final:
+                    samples.append(reader.getnframes())
+            return 'phrase' if final else 'draft'
+
+        server['stream_dictation'](io.BytesIO(SPEECH * 30), decode, events.append)
+        self.assertEqual(sum(samples), 30 * 16000)
+        self.assertLessEqual(max(samples), 12 * 16000)
+        self.assertEqual(events[-1], ('final', 'phrase phrase phrase'))
+
+    def test_silence_and_truncation(self):
+        events = []
+        def unexpected(*_):
+            self.fail('empty or invalid audio reached Qwen')
+        server['stream_dictation'](io.BytesIO(bytes(3 * RATE)), unexpected, events.append)
+        self.assertEqual(events[-1], ('final', ''))
+        with self.assertRaises(ValueError):
+            server['stream_dictation'](io.BytesIO(b'\x01'), unexpected, events.append)
+
+    def test_preview_events_are_never_committed(self):
+        rendered = []
+        last = client['receive_transcript'](io.BytesIO(b'["draft","cloud code"]\n["final","Claude Code"]\n'), rendered.append)
+        self.assertEqual(rendered, ['cloud code'])
+        self.assertEqual(last, 'Claude Code')
+        for invalid in (b'["draft","only"]\n', b'["final","a"]\n["final","b"]\n', b'["final","a\\u001b"]\n'):
+            with self.assertRaises(ValueError):
+                client['receive_transcript'](io.BytesIO(invalid), lambda _: None)
+
+    def test_legacy_wav_dispatch_preserves_the_original_bytes(self):
+        wav = server['clip_wav'](SPEECH)
+        received = []
+        server['receive_request'](io.BytesIO(wav), lambda _: self.fail('unexpected live request'),
+                                  received.append)
+        self.assertEqual(received, [wav])
+
+    def test_surface_typing_uses_a_gap_and_never_appends_enter(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tool = Path(tmp) / 'wtype-test'
+            tool.write_text('''#!/bin/sh
+[ "$#" -eq 3 ] && [ "$1" = -d ] && [ "$2" = 3 ] && [ "$3" = - ] || exit 1
+cat > "${0}.input"
+printf '%s' 'Česky and English' | cmp - "${0}.input"
+''')
+            tool.chmod(0o700)
+            client['type_transcript']('Česky\nand English', tool)
+
+    def test_left_and_right_channels_preserve_sample_bytes(self):
+        stereo = b'\x12\x34\x56\x78' * 3
+        self.assertEqual(client['mono_pcm'](stereo, 'left'), b'\x12\x34' * 3)
+        self.assertEqual(client['mono_pcm'](stereo, 'right'), b'\x56\x78' * 3)
+        with self.assertRaises(ValueError):
+            client['mono_pcm'](stereo[:-1], 'left')
+
+
+if __name__ == '__main__':
+    unittest.main()

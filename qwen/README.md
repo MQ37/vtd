@@ -26,6 +26,6 @@ release, without submitting it. Qwen processes up to 12 seconds at a time,
 preferring quieter cuts, and the final pass can revise the current draft.
 Capture is limited to 120 seconds. Speech and draft text are not journaled;
 the finalized dictation is passed to the typing tool on stdin, not in arguments.
-The experimental preview does not apply to the Surface SSH client or file
-transcription. Set `VTD_LIVE_PREVIEW=0` and restart `vtd.service` to return to
-one decode per recording.
+The Surface uses a [separate remote preview setup](../remote/README.md).
+File transcription does not show a live preview. Set `VTD_LIVE_PREVIEW=0`
+and restart `vtd.service` to return to one decode per recording on Ubuntu.

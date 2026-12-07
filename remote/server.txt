@@ -1,4 +1,5 @@
-"""Forced SSH command: bounded WAV in, transcript out; no TCP listener."""
+"""Forced SSH command: bounded batch WAV or live PCM in, transcript out."""
+import array
 import fcntl
 import http.client
 import io
@@ -14,12 +15,17 @@ import wave
 
 MAX_AUDIO = 4 * 1024 * 1024
 MAX_RESPONSE = 128 * 1024
+LIVE_HEADER = b'VTDLIVE1'
+RATE = 16000
+UPDATE = 2 * RATE * 2
+SEGMENT = 12 * RATE * 2
+MAX_PCM = 120 * RATE * 2
 NEUTRAL_PROMPT = b'Transcribe the speech faithfully.'
 
 
 class Backend(http.client.HTTPConnection):
-    def __init__(self, path):
-        super().__init__('localhost', timeout=20)
+    def __init__(self, path, timeout):
+        super().__init__('localhost', timeout=timeout)
         self.path = str(path)
 
     def connect(self):
@@ -28,7 +34,7 @@ class Backend(http.client.HTTPConnection):
         self.sock.connect(self.path)
 
 
-def transcribe(audio, path, prompt):
+def transcribe(audio, path, prompt, timeout=20):
     with wave.open(io.BytesIO(audio), 'rb') as wav:
         if (wav.getnchannels(), wav.getsampwidth(), wav.getframerate()) != (1, 2, 16000):
             raise ValueError('expected 16 kHz mono PCM WAV')
@@ -42,7 +48,7 @@ def transcribe(audio, path, prompt):
         if value:
             body += b'--' + boundary + b'\r\nContent-Disposition: form-data; name="' + key + b'"\r\n\r\n' + value + b'\r\n'
     body += b'--' + boundary + b'--\r\n'
-    conn = Backend(path)
+    conn = Backend(path, timeout)
     try:
         conn.request('POST', '/v1/audio/transcriptions', body,
                      {'Content-Type': 'multipart/form-data; boundary=' + boundary.decode()})
@@ -68,6 +74,94 @@ def transcribe_dictation(audio, path, prompt):
     return text
 
 
+def clip_wav(pcm):
+    out = io.BytesIO()
+    with wave.open(out, 'wb') as wav:
+        wav.setparams((1, 2, RATE, 0, 'NONE', 'not compressed'))
+        wav.writeframes(pcm)
+    return out.getvalue()
+
+
+def samples(pcm):
+    values = array.array('h', pcm)
+    if sys.byteorder != 'little':
+        values.byteswap()
+    return values
+
+
+def quiet_cut(pcm):
+    block = RATE // 20
+    values = samples(pcm)
+    at = min(range(SEGMENT // 2 - block, (SEGMENT - UPDATE) // 2 - 1, -block),
+             key=lambda i: sum(map(abs, values[i - block:i + block])))
+    return at * 2
+
+
+def stream_dictation(source, decode, emit):
+    """Redecode the current segment; commit each quiet cut exactly once."""
+    pending = bytearray()
+    committed = []
+    received = 0
+    next_update = UPDATE
+
+    def decode_pcm(pcm, final):
+        if not any(abs(sample) >= 64 for sample in samples(pcm)):
+            return ''
+        return decode(clip_wav(pcm), final)
+
+    while True:
+        # read1 returns available bytes without waiting for a full block from SSH.
+        chunk = source.read1(min(8192, next_update - len(pending)))
+        if not chunk:
+            break
+        received += len(chunk)
+        if received > MAX_PCM:
+            raise ValueError('live capture too long')
+        pending.extend(chunk)
+        if len(pending) < next_update:
+            continue
+        if len(pending) == SEGMENT:
+            cut = quiet_cut(pending)
+            text = decode_pcm(pending[:cut], True)
+            del pending[:cut]
+            if text:
+                committed.append(text)
+            next_update = min(SEGMENT, len(pending) + UPDATE)
+            draft = ''
+        else:
+            draft = decode_pcm(pending, False)
+            next_update = min(SEGMENT, len(pending) + UPDATE)
+        if draft or committed:
+            # Only send the displayed tail; the authoritative transcript comes at EOF.
+            emit(('draft', ' '.join((committed[-1] if committed else '', draft)).strip()[-350:]))
+    if len(pending) % 2:
+        raise ValueError('partial PCM sample')
+    if received >= RATE * 2 * 3 // 10 and pending:
+        text = decode_pcm(pending, True)
+        if text:
+            committed.append(text)
+    emit(('final', ' '.join(committed)))
+
+
+def send_event(event):
+    encoded = json.dumps(event, ensure_ascii=False).encode('utf-8')
+    if len(encoded) + 1 > MAX_RESPONSE:
+        raise ValueError('live response too long')
+    sys.stdout.buffer.write(encoded + b'\n')
+    sys.stdout.buffer.flush()
+
+
+def receive_request(source, live, batch):
+    header = source.read(len(LIVE_HEADER))
+    if header == LIVE_HEADER:
+        live(source)
+    else:
+        audio = header + source.read(MAX_AUDIO + 1 - len(header))
+        if not audio or len(audio) > MAX_AUDIO:
+            raise ValueError('invalid input size')
+        batch(audio)
+
+
 def main():
     # The key separately enforces source and denies all SSH forwarding.
     if len(sys.argv) != 3 or os.environ.get('SSH_ORIGINAL_COMMAND') != 'vtd-transcribe':
@@ -83,9 +177,20 @@ def main():
     lock_fd = os.open(runtime / 'vtd-remote.lock', os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW, 0o600)
     with os.fdopen(lock_fd, 'wb') as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        audio = sys.stdin.buffer.read(MAX_AUDIO + 1)
-        if not audio or len(audio) > MAX_AUDIO:
-            raise ValueError('invalid input size')
+
+        def live(source):
+            signal.alarm(150)
+
+            def decode(wav, final):
+                if final:
+                    return transcribe_dictation(wav, path, prompt)
+                try:
+                    return transcribe(wav, path, prompt or NEUTRAL_PROMPT, timeout=2)
+                except (OSError, EOFError, ValueError, KeyError, http.client.HTTPException):
+                    return ''
+
+            stream_dictation(source, decode, send_event)
+
         try:
             with (Path.home() / '.config/vtd/qwen-prompt.txt').open('rb') as f:
                 prompt = f.read(16385)
@@ -93,7 +198,9 @@ def main():
             prompt = b''
         if len(prompt) > 16384 or b'\x00' in prompt:
             raise ValueError('invalid local prompt')
-        print(transcribe_dictation(audio, runtime / 'vtd-qwen/asr.sock', prompt.strip()))
+        path = runtime / 'vtd-qwen/asr.sock'
+        prompt = prompt.strip()
+        receive_request(sys.stdin.buffer, live, lambda audio: print(transcribe_dictation(audio, path, prompt)))
 
 
 if __name__ == '__main__':

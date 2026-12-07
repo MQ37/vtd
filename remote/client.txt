@@ -9,6 +9,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import threading
 import wave
 
 RUNTIME = Path(os.environ['XDG_RUNTIME_DIR']) / 'vtd-remote-client'
@@ -16,6 +17,11 @@ SSH_CONFIG = Path.home() / '.config/vtd/remote-ssh.conf'
 SSH = '/usr/bin/ssh'
 ALIAS = 'vtd-transcription'
 CAPTURE_CHANNEL = os.environ.get('VTD_REMOTE_CAPTURE_CHANNEL', 'mono')
+LIVE_HEADER = b'VTDLIVE1'
+MAX_RESPONSE = 128 * 1024
+MAX_SECONDS = 115
+SSH_COMMAND = [SSH, '-F', str(SSH_CONFIG), '-T', ALIAS, 'vtd-transcribe']
+KEY_DELAY_MS = 3
 
 
 def unlocked():
@@ -30,27 +36,153 @@ def focused_window():
     p = subprocess.run(['/usr/bin/hyprctl', '-j', 'activewindow'], capture_output=True, timeout=2, check=True)
     return json.loads(p.stdout).get('address')
 
+def still_focused(window):
+    try:
+        return unlocked() and window == focused_window()
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return False
+
+def type_transcript(text, tool='/usr/bin/wtype'):
+    # One line only: never translate a dictated newline into an Enter key.
+    line = ' '.join(text.split())
+    subprocess.run([tool, '-d', str(KEY_DELAY_MS), '-'], input=line.encode(),
+                   timeout=10 + len(line) * KEY_DELAY_MS / 1000, check=True)
+
+
+def mono_pcm(raw, channel):
+    channels = 1 if channel == 'mono' else 2
+    if len(raw) % (2 * channels):
+        raise ValueError('truncated capture')
+    if channels == 1:
+        return raw
+    samples = array.array('h', raw)
+    return samples[0 if channel == 'left' else 1::2].tobytes()
+
 
 def prepare_audio(path, channel):
     channels = 1 if channel == 'mono' else 2
-    with wave.open(str(path), 'rb') as wav:
-        frames = wav.getnframes()
-        if (wav.getnchannels(), wav.getsampwidth(), wav.getframerate()) != (channels, 2, 16000):
-            raise ValueError('unexpected capture format')
-        if not 0 < frames <= 120 * 16000:
+    with path.open('rb') as raw:
+        limit = 120 * 16000 * 2 * channels
+        pcm = mono_pcm(raw.read(limit + 1), channel)
+        if not pcm or len(pcm) > 120 * 32000:
             raise ValueError('unexpected capture duration')
-        samples = array.array('h', wav.readframes(frames))
-    if len(samples) != frames * channels:
-        raise ValueError('truncated capture')
-    if channel != 'mono':
-        samples = samples[0 if channel == 'left' else 1::2]
-    peak = max(map(abs, samples))
-    print(f'vtd: captured {len(samples)} samples ({channel}), peak {peak}/32768', file=sys.stderr)
+    peak = max(map(abs, array.array('h', pcm)))
+    print(f'vtd: captured {len(pcm) // 2} samples ({channel}), peak {peak}/32768', file=sys.stderr)
     out = io.BytesIO()
     with wave.open(out, 'wb') as wav:
         wav.setparams((1, 2, 16000, 0, 'NONE', 'not compressed'))
-        wav.writeframes(samples.tobytes())
+        wav.writeframes(pcm)
     return out.getvalue()
+
+
+def receive_transcript(stream, render):
+    final = None
+    for _ in range(125):
+        line = stream.readline(MAX_RESPONSE + 1)
+        if not line:
+            if final is None:
+                raise ValueError('missing final transcript')
+            return final
+        if final is not None or len(line) > MAX_RESPONSE or not line.endswith(b'\n'):
+            raise ValueError('invalid transcript frame')
+        event = json.loads(line)
+        if not isinstance(event, list) or len(event) != 2:
+            raise ValueError('invalid transcript event')
+        kind, text = event
+        if not isinstance(text, str) or any(ord(c) < 32 and c not in '\t\n' for c in text):
+            raise ValueError('invalid transcript text')
+        if kind == 'draft':
+            render(text)
+        elif kind == 'final':
+            final = text
+        else:
+            raise ValueError('invalid transcript event')
+    raise ValueError('too many transcript frames')
+
+
+class Live:
+    def __init__(self, path):
+        self.path = path
+        self.stopped = threading.Event()
+        self.text = None
+        self.sent = False
+        self.preview = None
+        self.ssh = subprocess.Popen(SSH_COMMAND, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                    stderr=subprocess.DEVNULL)
+        try:
+            preview = Path(__file__).with_name('preview.py')
+            self.preview = subprocess.Popen([sys.executable, '-I', str(preview)],
+                                            env={**os.environ, 'GDK_BACKEND': 'x11'},
+                                            stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
+                                            stderr=subprocess.DEVNULL)
+            os.set_blocking(self.preview.stdin.fileno(), False)
+        except OSError:
+            print('vtd: preview renderer unavailable', file=sys.stderr)
+        self.writer = threading.Thread(target=self.send)
+        self.reader = threading.Thread(target=self.receive)
+        self.writer.start()
+        self.reader.start()
+
+    def send(self):
+        width = 2 if CAPTURE_CHANNEL == 'mono' else 4
+        leftover = b''
+        try:
+            with self.ssh.stdin as sink, self.path.open('rb') as source:
+                sink.write(LIVE_HEADER)
+                sink.flush()
+                while True:
+                    # Check before reading: once capture is stopped no more bytes can arrive.
+                    stopped = self.stopped.is_set()
+                    chunk = source.read(8192)
+                    if not chunk:
+                        if stopped:
+                            if leftover:
+                                raise ValueError('truncated capture')
+                            self.sent = True
+                            return
+                        self.stopped.wait(0.05)
+                        continue
+                    raw = leftover + chunk
+                    end = len(raw) - len(raw) % width
+                    if end:
+                        sink.write(mono_pcm(raw[:end], CAPTURE_CHANNEL))
+                        sink.flush()
+                    leftover = raw[end:]
+        except (OSError, ValueError):
+            self.sent = False
+
+    def receive(self):
+        def render(text):
+            if self.preview is not None:
+                line = ' '.join(text.split())[-350:] + '\n'
+                try:
+                    os.write(self.preview.stdin.fileno(), line.encode())
+                except OSError:
+                    pass  # A missed draft must not block or invalidate the transcript.
+        with self.ssh.stdout as stream:
+            try:
+                self.text = receive_transcript(stream, render)
+            except (OSError, ValueError):
+                pass
+
+    def finish(self, cancel=False):
+        self.stopped.set()
+        if cancel:
+            self.ssh.kill()
+        try:
+            status = self.ssh.wait(timeout=32)
+        except subprocess.TimeoutExpired:
+            self.ssh.kill()
+            status = self.ssh.wait()
+        finally:
+            self.writer.join()
+            self.reader.join()
+            if self.preview is not None:
+                self.preview.stdin.close()
+                self.preview.kill()
+                self.preview.wait()
+        if not cancel and status == 0 and self.sent:
+            return self.text
 
 
 def serve():
@@ -59,6 +191,8 @@ def serve():
     recorder = None
     recording = None
     started = 0
+    live = None
+    window = None
     path = RUNTIME / 'control.sock'
     path.unlink(missing_ok=True)
     with socket.socket(socket.AF_UNIX) as control:
@@ -68,11 +202,16 @@ def serve():
         control.settimeout(0.5)
         try:
             while True:
-                if recorder is not None and time.monotonic() - started > 115:
+                if recorder is not None and (time.monotonic() - started > MAX_SECONDS
+                                             or not still_focused(window)):
                     recorder.kill()
                     recorder.wait()
-                    recording.unlink(missing_ok=True)
                     recorder = None
+                    if live is not None:
+                        live.finish(cancel=True)
+                        live = None
+                    recording.unlink(missing_ok=True)
+                    recording = None
                 try:
                     conn, _ = control.accept()
                 except TimeoutError:
@@ -83,13 +222,30 @@ def serve():
                 if action == b'start' and recorder is None:
                     if not unlocked():
                         continue
-                    with tempfile.NamedTemporaryFile(dir=RUNTIME, suffix='.wav', delete=False) as f:
+                    try:
+                        window = focused_window()
+                    except (OSError, ValueError, subprocess.SubprocessError):
+                        continue
+                    if not window:
+                        continue
+                    with tempfile.NamedTemporaryFile(dir=RUNTIME, suffix='.pcm', delete=False) as f:
                         recording = Path(f.name)
                     started = time.monotonic()
                     channels = '1' if CAPTURE_CHANNEL == 'mono' else '2'
-                    recorder = subprocess.Popen(['/usr/bin/pw-record', '--rate', '16000', '--channels', channels,
-                                                 '--format', 's16', str(recording)], stdin=subprocess.DEVNULL,
-                                                stdout=subprocess.DEVNULL)
+                    try:
+                        recorder = subprocess.Popen(['/usr/bin/pw-record', '--raw', '--rate', '16000',
+                                                     '--channels', channels, '--format', 's16',
+                                                     '--sample-count', str(MAX_SECONDS * 16000), str(recording)],
+                                                    stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL)
+                    except OSError:
+                        recording.unlink(missing_ok=True)
+                        recording = None
+                        print('vtd: recorder unavailable', file=sys.stderr)
+                        continue
+                    try:
+                        live = Live(recording)
+                    except OSError:
+                        print('vtd: live connection unavailable, will use batch', file=sys.stderr)
                     print('vtd: recording started', file=sys.stderr)
                 elif action == b'stop' and recorder is not None:
                     elapsed = time.monotonic() - started
@@ -98,16 +254,17 @@ def serve():
                         recorder.terminate()
                         recorder.wait(timeout=2)
                         recorder = None
-                        if elapsed >= 0.3 and unlocked():
-                            window = focused_window()
-                            audio = prepare_audio(recording, CAPTURE_CHANNEL)
-                            result = subprocess.run([SSH, '-F', str(SSH_CONFIG), '-T', ALIAS, 'vtd-transcribe'], input=audio,
-                                                    stdout=subprocess.PIPE, timeout=32, check=True)
-                            text = result.stdout.decode().strip()
-                            if text and window and unlocked() and window == focused_window():
-                                # Single-line dictation: never turn backend control characters into keys.
-                                text = ' '.join(text.split())
-                                subprocess.run(['/usr/bin/wtype', '-'], input=text.encode(), timeout=10, check=True)
+                        if elapsed >= 0.3 and still_focused(window):
+                            text = live.finish() if live is not None else None
+                            live = None
+                            if text is None:
+                                print('vtd: live transcription unavailable, using batch', file=sys.stderr)
+                                audio = prepare_audio(recording, CAPTURE_CHANNEL)
+                                result = subprocess.run(SSH_COMMAND, input=audio, stdout=subprocess.PIPE,
+                                                        timeout=32, check=True)
+                                text = result.stdout.decode().strip()
+                            if text and still_focused(window):
+                                type_transcript(text)
                                 print('vtd: transcript inserted', file=sys.stderr)
                             elif text:
                                 print('vtd: focus changed; transcript not inserted', file=sys.stderr)
@@ -120,6 +277,9 @@ def serve():
                             recorder.kill()
                             recorder.wait()
                             recorder = None
+                        if live is not None:
+                            live.finish(cancel=True)
+                            live = None
                         recording.unlink(missing_ok=True)
                         recording = None
                         # Discard key events queued while transcription was busy.
@@ -136,6 +296,8 @@ def serve():
             if recorder is not None:
                 recorder.kill()
                 recorder.wait()
+            if live is not None:
+                live.finish(cancel=True)
             if recording is not None:
                 recording.unlink(missing_ok=True)
             path.unlink(missing_ok=True)
