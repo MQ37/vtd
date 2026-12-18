@@ -111,8 +111,9 @@ class Live:
                                     stderr=subprocess.DEVNULL)
         try:
             preview = Path(__file__).with_name('preview.py')
-            self.preview = subprocess.Popen([sys.executable, '-I', str(preview)],
-                                            env={**os.environ, 'GDK_BACKEND': 'x11'},
+            self.preview = subprocess.Popen([sys.executable, '-I', str(preview), '--layer-shell'],
+                                            env={**os.environ, 'GDK_BACKEND': 'wayland',
+                                                 'LD_PRELOAD': 'libgtk4-layer-shell.so'},
                                             stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
                                             stderr=subprocess.DEVNULL)
             os.set_blocking(self.preview.stdin.fileno(), False)

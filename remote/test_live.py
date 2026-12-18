@@ -7,6 +7,7 @@ import socket
 import threading
 import unittest
 import wave
+from unittest.mock import patch
 
 ROOT = Path(__file__).parent
 server = runpy.run_path(str(ROOT / 'server.txt'))
@@ -37,6 +38,19 @@ class LiveTest(unittest.TestCase):
             worker.join(timeout=2)
             self.assertFalse(worker.is_alive())
         self.assertEqual(requests, [(32000, False), (48000, True)])
+
+    def test_empty_glossary_decode_retries_with_neutral_prompt(self):
+        transcribe = server['transcribe_dictation']
+        prompts = []
+
+        def backend(_audio, _path, prompt, timeout):
+            self.assertEqual(timeout, 2)
+            prompts.append(prompt)
+            return '' if prompt == b'glossary' else 'spoken words'
+
+        with patch.dict(transcribe.__globals__, transcribe=backend):
+            self.assertEqual(transcribe(SPEECH, None, b'glossary', timeout=2), 'spoken words')
+        self.assertEqual(prompts, [b'glossary', server['NEUTRAL_PROMPT']])
 
     def test_long_capture_is_decoded_in_bounded_segments_without_losing_samples(self):
         samples = []

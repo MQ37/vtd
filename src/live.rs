@@ -152,9 +152,17 @@ struct Preview {
 
 impl Preview {
     fn start() -> io::Result<Self> {
-        let mut child = Command::new("/usr/bin/python3")
-            .args(["-I", "-c", include_str!("preview.py")])
-            .env("GDK_BACKEND", "x11")
+        let mut command = Command::new("/usr/bin/python3");
+        command.args(["-I", "-c", include_str!("preview.py")]);
+        if std::env::var("VTD_PREVIEW_LAYER_SHELL").as_deref() == Ok("1") {
+            command
+                .arg("--layer-shell")
+                .env("GDK_BACKEND", "wayland")
+                .env("LD_PRELOAD", "libgtk4-layer-shell.so.0");
+        } else {
+            command.env("GDK_BACKEND", "x11");
+        }
+        let mut child = command
             .stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null()).spawn()?;
         let stdin = child.stdin.take().filter(|stdin| {
             unsafe extern "C" {

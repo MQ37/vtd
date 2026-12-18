@@ -64,13 +64,13 @@ def transcribe(audio, path, prompt, timeout=20):
     return text.strip()
 
 
-def transcribe_dictation(audio, path, prompt):
+def transcribe_dictation(audio, path, prompt, timeout=20):
     primary = prompt or NEUTRAL_PROMPT
-    text = transcribe(audio, path, primary)
+    text = transcribe(audio, path, primary, timeout=timeout)
     if not text and primary != NEUTRAL_PROMPT:
         # Preserve glossary-biased results. An empty decode gets one bounded
         # retry; a neutral prompt avoids the prompt-free silence artifacts.
-        text = transcribe(audio, path, NEUTRAL_PROMPT)
+        text = transcribe(audio, path, NEUTRAL_PROMPT, timeout=timeout)
     return text
 
 
@@ -185,7 +185,7 @@ def main():
                 if final:
                     return transcribe_dictation(wav, path, prompt)
                 try:
-                    return transcribe(wav, path, prompt or NEUTRAL_PROMPT, timeout=2)
+                    return transcribe_dictation(wav, path, prompt, timeout=2)
                 except (OSError, EOFError, ValueError, KeyError, http.client.HTTPException):
                     return ''
 
