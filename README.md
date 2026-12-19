@@ -4,9 +4,10 @@
 
 # vtd
 
-A tiny, no-UI, push-to-talk voice dictation daemon for Linux. Hold a key, talk,
-release — your speech is transcribed locally and typed directly into whatever
-text field is focused, anywhere on your desktop.
+A tiny, no-UI, push-to-talk voice dictation daemon for Linux, with remote and
+Android clients. Hold a key, talk, release — your speech is transcribed on your
+own hardware and typed directly into whatever text field is focused, anywhere on
+your desktop.
 
 No Electron app, no tray icon, no cloud API calls. Just a background process
 that watches one key, a sandboxed local speech server, and a keyboard-injection
@@ -15,12 +16,15 @@ call.
 - **Fast:** the default [Phonon-2](https://huggingface.co/FermionResearch/Phonon-2)
   engine runs on the CPU and transcribes a typical utterance in roughly 50–150 ms
   (measured on a 16-core Ryzen AI Max+ 395) — no GPU needed.
-- **Private:** audio and text never leave your machine. The speech server runs in a
-  rootless podman container with **no network**.
+- **Private:** audio and text never leave hardware you control. The local speech server
+  runs in a rootless podman container with **no network**; remote and Android clients
+  talk only to your own server over Tailscale.
 - **Safe to install:** everything the Phonon backend downloads is pinned and hash-verified;
   see [Security model](#security-model).
 - **Wayland-proof:** types through `/dev/uinput` (`ydotool`), so it works on GNOME/mutter,
   KDE, sway and X11 alike.
+- **Other devices:** dictate from a second Linux laptop or from an Android phone, with the
+  speech model running on your main machine; see [Other devices](#other-devices).
 
 ## Quickstart
 
@@ -93,15 +97,19 @@ needs your user in the `render` group. Without `/dev/dri` it falls back to the C
 
 ## Choosing a backend
 
-| | **Phonon-2** (default) | **whisper.cpp** |
-|---|---|---|
-| Languages | English only | ~100 languages |
-| Speed (typical utterance) | ~50–150 ms, CPU only | ~1 s per utterance (process start + model load), GPU optional |
-| Accuracy (English, Open ASR Leaderboard avg. WER, per the model card) | 5.21 % | 6.58 % (`large-v3-turbo`) |
-| Footprint | ~1.2 GB RAM while running, ~2 GB disk | model file 0.1–3 GB |
-| Install | `vtd install` | `scripts/build-whisper.sh` + `vtd install --backend whisper` |
+| | **Phonon-2** (default) | **Qwen3-ASR** | **whisper.cpp** |
+|---|---|---|---|
+| Languages | English only | multilingual | ~100 languages |
+| Speed (typical utterance) | ~50–150 ms, CPU only | GPU via Vulkan (llama.cpp server) | ~1 s per utterance (process start + model load), GPU optional |
+| Accuracy (English, Open ASR Leaderboard avg. WER, per the model card) | 5.21 % | see the model card | 6.58 % (`large-v3-turbo`) |
+| Extras | hotword list | free-form context prompt, [live preview](qwen/README.md#live-dictation-preview-opt-in), serves [other devices](#other-devices) | initial prompt |
+| Footprint | ~1.2 GB RAM while running, ~2 GB disk | 1.7B Q8_0 GGUF model + llama.cpp container | model file 0.1–3 GB |
+| Install | `vtd install` | [manual setup](qwen/README.md) + `vtd install --backend qwen` | `scripts/build-whisper.sh` + `vtd install --backend whisper` |
 
-Use whisper.cpp if you dictate in a language other than English:
+Use Qwen3-ASR if you have a GPU and dictate in other languages, want a live draft while you
+speak, or want to dictate from other devices. See [the offline Qwen backend setup](qwen/README.md).
+
+Use whisper.cpp if you dictate in a language other than English without a Vulkan GPU:
 
 ```sh
 ./scripts/build-whisper.sh                       # auto-detects ROCm/HIP, falls back to CPU
@@ -175,7 +183,8 @@ the lock files, bump `IMAGE` in `src/phonon.rs`, and re-run `vtd install`.
    continuous hold, they re-fire make/break events every few hundred ms).
    Once no pulse arrives for ~500 ms, the key is considered released.
 4. The recording is POSTed (via `curl`) to the Phonon server on its Unix socket
-   (`/v1/audio/transcriptions`, OpenAI-compatible). With the whisper backend it is passed to
+   (`/v1/audio/transcriptions`, OpenAI-compatible). With the qwen backend it goes to a local
+   llama.cpp server on its own Unix socket; with the whisper backend it is passed to
    `whisper-cli` instead.
 5. The resulting text is typed into the focused field via `ydotool type` (1 ms
    between keys and a 2 ms key hold by default). If an app drops characters,
@@ -208,10 +217,20 @@ one-off ACL to test with: `sudo setfacl -m u:$USER:rw /dev/uinput`.
 Rootless podman needs `/etc/subuid` and `/etc/subgid` entries for your user (the default on
 most distros).
 
-## Configuration
+## Other devices
 
-For dictation on a lightweight Omarchy laptop with inference on another machine, see
-[remote dictation over Tailscale SSH](remote/README.md).
+Both clients need the [Qwen backend](qwen/README.md) on the machine that does the transcription,
+and reach it only over Tailscale. Neither keeps recordings or logs transcripts.
+
+- **Another Linux laptop:** hold Right Alt on a lightweight Omarchy laptop; audio streams over a
+  restricted Tailscale SSH key to the Qwen machine, a live draft pops up, and the final text is
+  typed on release. See [remote dictation over Tailscale SSH](remote/README.md).
+- **Android:** a floating bubble appears above the keyboard in any app; tap it, speak, tap again,
+  and the text is inserted at the cursor. The phone talks to a small token-authenticated
+  [HTTP gateway](remote/http/README.md) that listens only on the server's Tailscale address (or a
+  private-CA HTTPS proxy in front of it). The APK is built in podman; see [VTD for Android](android/README.md).
+
+## Configuration
 
 ### Custom transcription prompt
 
@@ -250,6 +269,7 @@ if they are set when you run it (except `VTD_PHONON_SOCKET`, which only applies 
 |---|---|---|
 | `VTD_BACKEND` | `phonon` | `phonon`, `qwen`, or `whisper` |
 | `VTD_QWEN_SOCKET` | `$XDG_RUNTIME_DIR/vtd-qwen/asr.sock` | Unix socket for a local llama.cpp speech server |
+| `VTD_LIVE_PREVIEW` | unset | `1` shows a live draft while the key is held (Qwen backend, X11/XWayland); see [live preview](qwen/README.md#live-dictation-preview-opt-in) |
 | `VTD_KEYBOARD_DEVICE` | all physical keyboards | Optional single-device override (`/dev/input/eventN` or stable `/dev/input/by-id/…` path) |
 | `VTD_TRIGGER_KEY` | `100` (`KEY_RIGHTALT`) | Linux key code to hold |
 | `VTD_KEY_DELAY` | `1` | ms between typed keys (`ydotool type --key-delay`; ydotool's own default is 20) |
