@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Tailscale's 100.64.0.0/10 cannot be expressed here, so the app itself
+     refuses plain http:// to anything that is not a Tailscale address (Gateway.check). -->
+<network-security-config>
+    <!-- Trust user-installed CAs too, so a private CA (installed in Android's
+         Settings > Security > Encryption & credentials) can secure https:// servers.
+         The app only ever connects to the one server URL the user enters. -->
+    <base-config cleartextTrafficPermitted="true">
+        <trust-anchors>
+            <certificates src="system" />
+            <certificates src="user" />
+        </trust-anchors>
+    </base-config>
+</network-security-config>

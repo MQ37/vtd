@@ -1,0 +1,18 @@
+[Unit]
+Description=VTD HTTP dictation gateway (Tailscale address only)
+After=vtd-qwen.service
+
+[Service]
+# Replace SERVER_TAIL_IP with this machine's Tailscale address (tailscale ip -4).
+# Optionally add --allow-peer PHONE_TAIL_IP to accept only the phone.
+ExecStart=/usr/bin/python3 -I -S %h/.local/lib/vtd-remote/gateway.py --listen SERVER_TAIL_IP --port 8765 --token-file %h/.config/vtd/http-token
+Restart=on-failure
+RestartSec=5
+NoNewPrivileges=yes
+LockPersonality=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+SystemCallArchitectures=native
+UMask=0077
+
+[Install]
+WantedBy=default.target

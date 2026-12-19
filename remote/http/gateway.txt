@@ -1,0 +1,295 @@
+"""Tailnet-only HTTP dictation gateway: one bounded WAV in, transcript JSON out.
+
+Reuses the SSH gateway (server.py next to this file) for the Qwen request,
+glossary handling and the neutral-prompt retry, and shares its decode lock.
+Standard library only. Never logs audio, transcripts or the token.
+"""
+import argparse
+import errno
+import fcntl
+import hmac
+import http.client
+import http.server
+import io
+import ipaddress
+import json
+import os
+from pathlib import Path
+import runpy
+import socket
+import stat
+import sys
+import threading
+import time
+import wave
+
+MAX_SECONDS = 120
+MAX_BODY = 44 + MAX_SECONDS * 16000 * 2 + 4096  # 16 kHz mono s16 WAV plus header slack
+MAX_CONNECTIONS = 4
+READ_TIMEOUT = 10       # seconds per socket read
+BODY_DEADLINE = 60      # seconds to receive a whole upload
+DECODE_TIMEOUT = 20     # seconds per backend attempt (at most two attempts)
+TAILNET = (ipaddress.ip_network('100.64.0.0/10'), ipaddress.ip_network('fd7a:115c:a1e0::/48'))
+IP_FREEBIND = 15
+
+
+def tailnet_address(text):
+    address = ipaddress.ip_address(text)
+    if not any(address in net for net in TAILNET):
+        raise ValueError(f'{text} is not a Tailscale address')
+    return address
+
+
+def read_secret(path):
+    """Token file must be private to its owner; returns bytes."""
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+    with os.fdopen(fd, 'rb') as f:
+        st = os.fstat(f.fileno())
+        if st.st_uid != os.getuid() or stat.S_IMODE(st.st_mode) & 0o077:
+            raise ValueError('token file must be owned by this user with mode 0600')
+        token = f.read(1025).strip()
+    if not 32 <= len(token) <= 1024 or not token.isascii() or any(c <= 32 for c in token):
+        raise ValueError('token must be 32-1024 printable ASCII characters')
+    return token
+
+
+def check_wav(audio):
+    """Raise ValueError unless audio is a complete 16 kHz mono 16-bit WAV of 0-120 s."""
+    try:
+        with wave.open(io.BytesIO(audio), 'rb') as wav:
+            params = (wav.getnchannels(), wav.getsampwidth(), wav.getframerate())
+            frames = wav.getnframes()
+            complete = len(wav.readframes(frames)) == 2 * frames
+    except (wave.Error, EOFError) as e:
+        raise ValueError('not a WAV file') from e
+    if params != (1, 2, 16000):
+        raise ValueError('expected 16 kHz mono 16-bit WAV')
+    if not 0 < frames <= MAX_SECONDS * 16000 or not complete:
+        raise ValueError('invalid duration or truncated WAV')
+    return frames / 16000
+
+
+class Busy(Exception):
+    pass
+
+
+class Engine:
+    """Backend access: shared lock with the SSH gateway, glossary, retry."""
+
+    def __init__(self, server_path, runtime=None, prompt_path=None):
+        self.speech = runpy.run_path(str(server_path))
+        self.runtime = Path(runtime or Path('/run/user') / str(os.getuid()))
+        self.prompt_path = Path(prompt_path or Path.home() / '.config/vtd/qwen-prompt.txt')
+        st = self.runtime.stat()
+        if st.st_uid != os.getuid() or stat.S_IMODE(st.st_mode) != 0o700:
+            raise ValueError('unsafe runtime directory')
+        self.socket_path = self.runtime / 'vtd-qwen/asr.sock'
+
+    def prompt(self):
+        # Read per request, like the SSH gateway, so glossary edits apply immediately.
+        try:
+            with self.prompt_path.open('rb') as f:
+                prompt = f.read(16385)
+        except FileNotFoundError:
+            return b''
+        if len(prompt) > 16384 or b'\x00' in prompt:
+            raise ValueError('invalid local prompt')
+        return prompt.strip()
+
+    def backend_ready(self):
+        sock = socket.socket(socket.AF_UNIX)
+        sock.settimeout(1)
+        try:
+            sock.connect(str(self.socket_path))
+            return True
+        except OSError:
+            return False
+        finally:
+            sock.close()
+
+    def transcribe(self, audio):
+        fd = os.open(self.runtime / 'vtd-remote.lock', os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+        with os.fdopen(fd, 'wb') as lock:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError as e:
+                raise Busy() from e
+            return self.speech['transcribe_dictation'](audio, self.socket_path, self.prompt(), timeout=DECODE_TIMEOUT)
+
+
+class Handler(http.server.BaseHTTPRequestHandler):
+    server_version = 'vtd-http'
+    sys_version = ''
+    protocol_version = 'HTTP/1.0'
+    timeout = READ_TIMEOUT
+
+    def log_message(self, format, *args):
+        pass  # request lines are logged by log_result without payloads
+
+    def log_result(self, code, started):
+        sys.stderr.write(f'{self.command} {self.path.split("?")[0][:64]} {code} {time.monotonic() - started:.2f}s\n')
+
+    def reply(self, code, payload, headers=()):
+        body = json.dumps(payload, ensure_ascii=False).encode()
+        self.send_response(code)
+        self.send_header('Content-Type', 'application/json; charset=utf-8')
+        self.send_header('Content-Length', str(len(body)))
+        self.send_header('Cache-Control', 'no-store')
+        for key, value in headers:
+            self.send_header(key, value)
+        self.end_headers()
+        self.wfile.write(body)
+        self.log_result(code, self.started)
+
+    def fail(self, code, error, headers=()):
+        self.reply(code, {'error': error}, headers)
+
+    def authorized(self):
+        presented = self.headers.get('Authorization', '')
+        scheme, _, token = presented.partition(' ')
+        # Constant-time for equal lengths; only the token length can leak.
+        return scheme.lower() == 'bearer' and hmac.compare_digest(token.strip().encode('latin-1', 'replace'),
+                                                                   self.server.token)
+
+    def route(self, method):
+        self.started = time.monotonic()
+        path = self.path.split('?')[0]
+        if path not in ('/v1/health', '/v1/transcribe'):
+            return self.fail(404, 'not_found')
+        if not self.authorized():
+            return self.fail(401, 'unauthorized', [('WWW-Authenticate', 'Bearer')])
+        if path == '/v1/health':
+            if method != 'GET':
+                return self.fail(405, 'method_not_allowed', [('Allow', 'GET')])
+            return self.reply(200, {'ok': True, 'backend': self.server.engine.backend_ready(),
+                                    'max_seconds': MAX_SECONDS})
+        if method != 'POST':
+            return self.fail(405, 'method_not_allowed', [('Allow', 'POST')])
+        self.transcribe()
+
+    def transcribe(self):
+        if 'chunked' in self.headers.get('Transfer-Encoding', '').lower():
+            return self.fail(411, 'length_required')
+        try:
+            length = int(self.headers.get('Content-Length', ''))
+        except ValueError:
+            return self.fail(411, 'length_required')
+        if length > MAX_BODY:
+            return self.fail(413, 'too_large')
+        if length <= 0:
+            return self.fail(400, 'bad_audio')
+        audio = bytearray()
+        deadline = self.started + BODY_DEADLINE
+        while len(audio) < length:
+            if time.monotonic() > deadline:
+                return self.fail(408, 'upload_timeout')
+            chunk = self.rfile.read1(min(65536, length - len(audio)))
+            if not chunk:
+                return  # client went away; nothing to answer
+            audio.extend(chunk)
+        audio = bytes(audio)
+        try:
+            check_wav(audio)
+        except ValueError:
+            return self.fail(400, 'bad_audio')
+        try:
+            text = self.server.engine.transcribe(audio)
+        except Busy:
+            return self.fail(429, 'busy', [('Retry-After', '2')])
+        except (TimeoutError, socket.timeout):
+            return self.fail(504, 'backend_timeout')
+        except OSError:
+            return self.fail(503, 'backend_unavailable')
+        except (ValueError, KeyError, EOFError, json.JSONDecodeError, http.client.HTTPException):
+            return self.fail(502, 'backend_error')
+        self.reply(200, {'text': text})
+
+    def do_GET(self):
+        self.route('GET')
+
+    def do_POST(self):
+        self.route('POST')
+
+    def do_PUT(self):
+        self.route('PUT')
+
+    def do_DELETE(self):
+        self.route('DELETE')
+
+
+class Gateway(http.server.ThreadingHTTPServer):
+    daemon_threads = True
+    request_queue_size = 8
+
+    def __init__(self, address, port, token, engine, allowed_peers=None, freebind=False):
+        self.token = token
+        self.engine = engine
+        self.allowed_peers = allowed_peers
+        self.slots = threading.BoundedSemaphore(MAX_CONNECTIONS)
+        self.address_family = socket.AF_INET6 if ipaddress.ip_address(address).version == 6 else socket.AF_INET
+        self.freebind = freebind
+        super().__init__((str(address), port), Handler)
+
+    def server_bind(self):
+        if self.freebind:
+            # Bind the tailnet address even before tailscaled has brought it up.
+            self.socket.setsockopt(socket.SOL_IP, IP_FREEBIND, 1)
+        super().server_bind()
+
+    def verify_request(self, request, client_address):
+        peer = ipaddress.ip_address(client_address[0].split('%')[0])
+        if getattr(peer, 'ipv4_mapped', None):
+            peer = peer.ipv4_mapped
+        if self.allowed_peers is not None:
+            return peer in self.allowed_peers
+        return any(peer in net for net in TAILNET)
+
+    def process_request(self, request, client_address):
+        if not self.slots.acquire(blocking=False):
+            try:
+                request.sendall(b'HTTP/1.0 503 Service Unavailable\r\nContent-Length: 0\r\nRetry-After: 2\r\n\r\n')
+            except OSError:
+                pass
+            self.shutdown_request(request)
+            return
+        try:
+            super().process_request(request, client_address)
+        except BaseException:
+            self.slots.release()
+            raise
+
+    def process_request_thread(self, request, client_address):
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            self.slots.release()
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument('--listen', required=True, type=tailnet_address,
+                        help="this machine's Tailscale IPv4 or IPv6 address")
+    parser.add_argument('--port', type=int, default=8765)
+    parser.add_argument('--token-file', required=True, type=Path)
+    parser.add_argument('--allow-peer', action='append', type=tailnet_address, default=None,
+                        help='restrict clients to these Tailscale addresses (repeatable)')
+    parser.add_argument('--server', type=Path, default=Path(__file__).with_name('server.py'),
+                        help='installed SSH gateway providing transcribe_dictation')
+    args = parser.parse_args(argv)
+    token = read_secret(args.token_file)
+    engine = Engine(args.server)
+    try:
+        gateway = Gateway(args.listen, args.port, token, engine, args.allow_peer, freebind=True)
+    except OSError as e:
+        if e.errno == errno.EADDRNOTAVAIL:
+            sys.exit('vtd-http: listen address is not available')
+        raise
+    sys.stderr.write(f'vtd-http: listening on {args.listen} port {args.port}\n')
+    gateway.serve_forever()
+
+
+if __name__ == '__main__':
+    try:
+        main()
+    except (OSError, ValueError) as e:
+        sys.exit(f'vtd-http: {e}')
