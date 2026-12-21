@@ -1,5 +1,5 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="service_description">Shows a microphone bubble while the keyboard is open. VTD uses this access only to notice when the keyboard is open and to insert your dictation into the field you are typing in, the way your keyboard would; it reads the field\'s text only at that moment, to place the words at the cursor. It does not perform gestures or record keystrokes. Audio goes only to the server you set in VTD and is never stored.</string>
-    <color name="icon_bg">#FF1B5E20</color>
+    <color name="icon_bg">#FF951B20</color>
 </resources>

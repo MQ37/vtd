@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="logo.svg" alt="vtd mascot" width="160">
+  <img src="logo.svg" alt="vtd seal: Templar cross, VOX CLAMANTIS IN DESERTO" width="160">
 </p>
 
 # vtd
