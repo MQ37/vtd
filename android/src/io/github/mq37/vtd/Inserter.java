@@ -1,13 +1,17 @@
 package io.github.mq37.vtd;
 
 import android.accessibilityservice.AccessibilityService;
+import android.accessibilityservice.InputMethod;
 import android.content.ClipData;
 import android.content.ClipDescription;
 import android.content.ClipboardManager;
 import android.os.Bundle;
 import android.os.PersistableBundle;
 import android.text.InputType;
+import android.text.TextUtils;
 import android.view.accessibility.AccessibilityNodeInfo;
+import android.view.inputmethod.EditorInfo;
+import android.view.inputmethod.SurroundingText;
 
 /** Puts a transcript into a text field of another app, or on the clipboard when that is not possible. */
 final class Inserter {
@@ -16,8 +20,8 @@ final class Inserter {
     private Inserter() {
     }
 
-    /** Fields the bubble serves: editable, not a password, not a number/phone/date field. */
-    static boolean dictatable(AccessibilityNodeInfo n) {
+    /** Fields whose whole text we may rewrite: editable plain text, not a password or number/phone/date field. */
+    static boolean rewritable(AccessibilityNodeInfo n) {
         if (n == null || n.isPassword() || !n.isEnabled()) return false;
         CharSequence cls = n.getClassName();
         if (!n.isEditable() && (cls == null || !cls.toString().endsWith("EditText"))) return false;
@@ -32,18 +36,52 @@ final class Inserter {
      */
     static int insert(AccessibilityService s, AccessibilityNodeInfo target, CharSequence pkg, String text) {
         AccessibilityNodeInfo node = null;
-        if (target != null && target.refresh() && dictatable(target)) {
+        if (target != null && target.refresh() && rewritable(target)) {
             node = target;
         } else {
             AccessibilityNodeInfo f = s.findFocus(AccessibilityNodeInfo.FOCUS_INPUT);
-            if (dictatable(f) && pkg != null && pkg.equals(f.getPackageName())) node = f;
+            if (rewritable(f) && pkg != null && TextUtils.equals(pkg, f.getPackageName())) node = f;
         }
-        if (node != null) {
-            if (setText(node, text)) return INSERTED;
-            if (paste(s, node, text)) return PASTED;
-        }
+        if (node != null && setText(node, text)) return INSERTED;
+        if (type(s, pkg, text)) return INSERTED;
+        if (node != null && paste(s, node, text)) return PASTED;
         clip(s, text);
         return COPIED;
+    }
+
+    /** Package of the editor the keyboard is typing into, or null when no input is active. */
+    static CharSequence editorPackage(AccessibilityService s) {
+        InputMethod im = s.getInputMethod();
+        EditorInfo ei = im != null && im.getCurrentInputStarted() ? im.getCurrentInputEditorInfo() : null;
+        return ei != null ? ei.packageName : null;
+    }
+
+    /**
+     * Types through the input connection the keyboard uses, so it works in fields that expose no editable
+     * accessibility node or cannot be rewritten: passwords, numbers, terminals, custom editors.
+     */
+    private static boolean type(AccessibilityService s, CharSequence pkg, String text) {
+        InputMethod im = s.getInputMethod();
+        if (im == null || pkg == null || !TextUtils.equals(pkg, editorPackage(s))) return false;
+        InputMethod.AccessibilityInputConnection ic = im.getCurrentInputConnection();
+        if (ic == null) return false;
+        SurroundingText before = ic.getSurroundingText(1, 1, 0);
+        String t = text.trim();
+        if (before != null && before.getText() != null) {
+            CharSequence cur = before.getText();
+            int a = Math.min(before.getSelectionStart(), before.getSelectionEnd());
+            int b = Math.max(before.getSelectionStart(), before.getSelectionEnd());
+            if (a >= 0 && b <= cur.length()) t = spaced(cur, a, b, text);
+        }
+        if (t.isEmpty()) return false;
+        ic.commitText(t, 1, null);
+        if (before == null) return true; // the editor hides its text (terminals): nothing to check against
+        // commitText reports nothing; a field that filters input (digits only) must not swallow the text.
+        SurroundingText after = ic.getSurroundingText(t.length(), 0, 0);
+        if (after == null || after.getText() == null) return true;
+        CharSequence got = after.getText();
+        int end = after.getSelectionStart();
+        return end >= t.length() && end <= got.length() && t.contentEquals(got.subSequence(end - t.length(), end));
     }
 
     private static boolean setText(AccessibilityNodeInfo node, String text) {

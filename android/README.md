@@ -34,7 +34,7 @@ Wispr Flow documents its Android bubble in the most detail, so it is the main re
 **Accessibility service + accessibility overlay, no IME.** The bubble is a `TYPE_ACCESSIBILITY_OVERLAY` window owned by the accessibility service. Permissions: microphone (runtime), the accessibility service switch, and the install-time `INTERNET` and `ACCESS_NETWORK_STATE` (to say "Tailscale is off" instead of a generic network error). No overlay permission, no notification permission, no battery exemption and no foreground service: the emulator tests show capture from the accessibility service is not silenced while another app is in front, on Android 16 and 17. An IME would work in fields that block accessibility (some banking apps), but means switching away from Gboard for every dictation; that is a worse everyday trade.
 
 **Bubble behaviour.**
-- Visible when a keyboard window is open, the focused field is editable, not a password/number/phone field, and the phone is unlocked. Stays visible while recording or transcribing even if the keyboard closes.
+- Visible whenever a keyboard window is open and the phone is unlocked, in any field the keyboard types into: text, password, number, terminal and custom editors. Stays visible while recording or transcribing even if the keyboard closes.
 - 52 dp circle, snaps to the left or right edge, remembers side and height *relative to the keyboard top*, never covers the keyboard. Default: right edge, clear of a chat app's input row.
 - Drag to the ✕ target at the bottom centre to hide it for 10 minutes; opening the app brings it back.
 - Tap: record. Tap again: stop and insert. ✕ (placed away from the bubble) discards while recording or transcribing. Taps within 400 ms of a state change are ignored.
@@ -42,7 +42,11 @@ Wispr Flow documents its Android bubble in the most detail, so it is the main re
 - Transcribing: spinner, ✕ only. Inserted: green ✓ for 0.7 s. Error: amber bubble with a one-line label: *Tailscale is off*, *Can't reach server*, *Wrong token*, *Server busy*, *Speech server down*, *Took too long*, *Nothing heard*, *Microphone blocked*, *Set up VTD first*. For network/server errors the audio stays in memory and tapping the bubble retries; ✕ discards.
 - Haptics on start, stop, insert and error.
 
-**Insertion.** Into the field that had focus when recording started, at the cursor (or at the end), adding a space when the text before it does not end in whitespace. If that field is gone, insert into the current focused field only if it is in the same app; otherwise copy to the clipboard (marked sensitive) and say *Copied*. `ACTION_SET_TEXT` first, clipboard + `ACTION_PASTE` second.
+**Insertion.** Into the field that had focus when recording started, at the cursor (or at the end), adding a space when the text before it does not end in whitespace. If that field is gone, insert into the current focused field only if it is in the same app; otherwise copy to the clipboard (marked sensitive) and say *Copied*. In order:
+1. `ACTION_SET_TEXT` for ordinary text fields whose text is readable.
+2. Otherwise the text is typed through the keyboard's own input connection (`flagInputMethodEditor`, Android 13+), as a keyboard would. This covers password and number fields, terminals and editors that expose no editable accessibility node. Where the field shows its text, VTD checks it landed; a field that rejects it (letters in a digits-only field) falls through.
+3. Clipboard + `ACTION_PASTE`.
+4. Clipboard only, with *Copied*.
 
 **Settings screen.** Setup checklist (microphone, bubble switch, server; the server is tested whenever the app opens), URL, token, *Test*, and a *Try it* field. The restricted-settings steps appear only when Android reports the app was installed from a file. Plain `http://` is allowed only to `100.64.0.0/10`, `fd7a:115c:a1e0::/48` or `*.ts.net` (resolved addresses checked); anything else must be `https://`. Redirects are not followed. The token is stored in app-private storage and excluded from backups.
 
@@ -63,7 +67,7 @@ Android may show a notification a day later asking whether VTD should keep acces
 
 ## Using it
 
-- The bubble appears on the right while a keyboard is open in a normal text field. Tap to record (it turns red, shows a timer and a level ring, and music pauses); tap again to insert. ✕ next to the timer discards.
+- The bubble appears on the right whenever the keyboard is open, in any field. Tap to record (it turns red, shows a timer and a level ring, and music pauses); tap again to insert. ✕ next to the timer discards.
 - If something goes wrong the bubble turns amber with the reason. For network and server problems the recording is kept: tap the bubble to send it again.
 - Drag the bubble anywhere along either edge; it remembers the side and its height above the keyboard. Drop it on the ✕ at the bottom to hide it for 10 minutes; opening VTD brings it back.
 - Recording stops by itself at 2:00 (the gateway's limit) and is transcribed; at 1:50 it vibrates and turns orange.
@@ -88,7 +92,7 @@ The emulator test boots a fresh headless emulator with no network, runs the real
 | Onboarding | microphone prompt, accessibility on, URL and token typed, *Connected* |
 | Dictation | into VTD's own field, and into another app (Settings search) at the cursor with a space added |
 | Microphone | not silenced while another app is in front, without a foreground service |
-| Fields | hidden in password fields; stays while recording after the keyboard closes and still inserts there |
+| Fields | shows in a password field and types into it through the keyboard's input connection; stays while recording after the keyboard closes and still inserts there |
 | Errors | speech server down, server busy (another decode holds the lock), Tailscale path gone, wrong token: nothing inserted, one tap retries the kept recording and inserts it once |
 | Cancel | ✕ sends nothing and inserts nothing |
 | Bubble | drag to the left edge is remembered; drop on ✕ hides it; opening the app brings it back |
@@ -98,15 +102,15 @@ Screenshots land in `$OUT/shots`.
 
 ## Results
 
-Built and tested 2026-12-18 in rootless Podman:
+Built and tested 2026-12-18 in rootless Podman; typing into any field re-tested 2026-12-19:
 
 | | |
 | --- | --- |
 | APK | **33,276 bytes** (32.5 KiB), debug-signed (APK signature v2/v3); `classes.dex` 42 KB before compression |
 | SDK levels | minSdk 34 (Android 14), targetSdk 36, compiled against Android 16 |
 | Permissions | `RECORD_AUDIO`, `INTERNET`, `ACCESS_NETWORK_STATE`, plus the accessibility switch |
-| Android 16 emulator | 27/27 checks, including the long cases |
-| Android 17 emulator | 23/23 checks |
+| Android 16 emulator | 25/25 checks (the 3 long cases passed on 2026-12-18 and were not re-run) |
+| Android 17 emulator | 25/25 checks |
 | Gateway unit tests | 14/14 (`remote/http/test_gateway.py`) |
 
 The microphone check matters most: on both versions, capture from the accessibility service was not silenced while Settings was in front, so no foreground service, notification or overlay permission is needed.
@@ -115,7 +119,7 @@ The microphone check matters most: on both versions, capture from the accessibil
 
 - A real phone: microphone quality, haptics feel, Gboard on hardware, and the restricted-settings flow after a Files install (the emulator installs over `adb`, which Android does not restrict).
 - Real Tailscale on Android (the test uses NAT to a `100.x` address; the app's "Tailscale is off" hint looks for any VPN network).
-- Apps with unusual text fields. Insertion uses `ACTION_SET_TEXT` and falls back to paste and then the clipboard, but some apps (banking, some chat apps) block or ignore accessibility input.
+- Apps with unusual text fields beyond the emulator's password field: terminals and custom editors should take the typed path, but some apps (banking, some chat apps) block accessibility input altogether; then the text ends up on the clipboard.
 - Advanced Protection mode: Android 17 revokes accessibility access from apps that are not accessibility tools, so VTD will not work with it on.
 
 [w-trouble]: https://docs.wisprflow.ai/articles/5002934560-Troubleshooting-the-Flow-Bar-(Desktop)-and-Flow-Bubble-(Android)

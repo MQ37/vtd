@@ -84,11 +84,22 @@ check "capture not silenced while another app is in front" sh -c \
   "adb shell dumpsys audio | grep 'pack:io.github.mq37.vtd' | tail -1 | grep -q 'not silenced'"
 check "one request for one dictation" test "$(requests)" -eq $((before + 1))
 
-# ---- 3. password field: no bubble ----
+# ---- 3. password field (VTD's token): no accessibility text access, so it is typed like a keyboard ----
 $U tap 'Clear text'; sleep 1
 adb shell am start -n io.github.mq37.vtd/.Main >/dev/null; sleep 2
-$U tap '••••'; sleep 2
-check "hidden in password fields" sh -c "! $U bubble"
+dots() { $U text '^••••' | python3 -I -c 'import sys; print(len(sys.stdin.read().strip()))'; }
+n0=$(dots)
+$U tap '^••••'; sleep 1; adb shell input keyevent MOVE_END; sleep 1
+check "bubble shows in password fields" $U bubble
+tapb; sleep 3; tapb; sleep 3
+shot 08b-password
+n1=$(dots)
+added=$((n1 - n0))
+check "typed into a password field (+$added chars)" sh -c "[ $added -eq 15 ] || [ $added -eq 16 ]"
+# put the token back: the bubble uses the saved token at once
+[ "$added" -gt 0 ] && adb shell input keyevent $(yes 67 | head -n "$added" | tr '\n' ' ')
+sleep 1
+check "token restored" test "$(dots)" -eq "$n0"
 adb shell input keyevent BACK
 
 # ---- 4. speech server down, then retry the same audio ----

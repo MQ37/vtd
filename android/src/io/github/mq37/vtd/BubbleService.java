@@ -19,6 +19,7 @@ import android.media.AudioManager;
 import android.os.Handler;
 import android.os.Looper;
 import android.os.SystemClock;
+import android.text.TextUtils;
 import android.util.TypedValue;
 import android.view.Gravity;
 import android.view.HapticFeedbackConstants;
@@ -36,7 +37,7 @@ import android.widget.TextView;
 import android.widget.Toast;
 
 /**
- * Owns the bubble: watches for a keyboard plus an editable field, records on tap, sends the audio to the
+ * Owns the bubble: shows it while a keyboard is open, records on tap, sends the audio to the
  * gateway and inserts the transcript. Everything runs on the main thread except capture and HTTP.
  */
 public final class BubbleService extends AccessibilityService implements Recorder.Listener {
@@ -196,9 +197,10 @@ public final class BubbleService extends AccessibilityService implements Recorde
         }
         int st = bubble.state();
         boolean active = st == BubbleView.RECORDING || st == BubbleView.BUSY;
-        boolean ok = kb != null && Inserter.dictatable(focused) && SystemClock.uptimeMillis() >= hiddenUntil
+        // Any field the keyboard types into qualifies; Inserter picks a way in that the field accepts.
+        boolean ok = kb != null && SystemClock.uptimeMillis() >= hiddenUntil
                 && !getSystemService(KeyguardManager.class).isKeyguardLocked();
-        if (ok && st == BubbleView.ERROR && fieldPkg != null && !fieldPkg.equals(focused.getPackageName())) {
+        if (ok && st == BubbleView.ERROR && fieldPkg != null && !TextUtils.equals(fieldPkg, inputPackage(focused))) {
             pending = null; // a failed dictation from another app: never retry it here
             setState(BubbleView.IDLE);
         }
@@ -381,7 +383,7 @@ public final class BubbleService extends AccessibilityService implements Recorde
             return;
         }
         field = findFocus(AccessibilityNodeInfo.FOCUS_INPUT);
-        fieldPkg = field != null ? field.getPackageName() : null;
+        fieldPkg = inputPackage(field);
         pending = null;
         serverWarn = Gateway.OK;
         warned = false;
@@ -531,6 +533,12 @@ public final class BubbleService extends AccessibilityService implements Recorde
     private void abandonFocus() {
         if (focus != null) getSystemService(AudioManager.class).abandonAudioFocusRequest(focus);
         focus = null;
+    }
+
+    /** The app being typed into: the keyboard's editor, else the focused node's app. */
+    private CharSequence inputPackage(AccessibilityNodeInfo focused) {
+        CharSequence pkg = Inserter.editorPackage(this);
+        return pkg != null ? pkg : focused != null ? focused.getPackageName() : null;
     }
 
     private void openApp() {
