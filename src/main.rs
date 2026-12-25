@@ -5,6 +5,7 @@ mod install;
 mod keyboard;
 mod phonon;
 mod live;
+mod settings;
 mod transcribe;
 
 fn main() {
@@ -23,6 +24,7 @@ fn main() {
         Some("uninstall") => install::uninstall(args[1..].iter().any(|a| a == "--purge")),
         Some("transcribe") => transcribe::run(&args[1..]),
         Some("status") => install::status(),
+        Some("config") => settings::run(),
         Some("-h") | Some("--help") | Some("help") => print_help(),
         Some(other) => {
             eprintln!("vtd: unknown command {other:?}\n");
@@ -92,6 +94,7 @@ fn print_help() {
          \x20                        --heavy: use whisper large-v3 on the GPU instead (slow, most\n\
          \x20                        accurate, auto-detects Czech/English; needs `install --heavy`)\n\
          \x20 vtd status             Show backend, model and service status\n\
+         \x20 vtd config             Change this machine's settings interactively and test typing\n\
          \n\
          Configuration (environment variables):\n\
          \x20 VTD_BACKEND            phonon (default), qwen, or whisper\n\

@@ -17,11 +17,15 @@ SSH_CONFIG = Path.home() / '.config/vtd/remote-ssh.conf'
 SSH = '/usr/bin/ssh'
 ALIAS = 'vtd-transcription'
 CAPTURE_CHANNEL = os.environ.get('VTD_REMOTE_CAPTURE_CHANNEL', 'mono')
+MIC_TARGET = os.environ.get('VTD_MIC_TARGET')
+LIVE_PREVIEW = os.environ.get('VTD_LIVE_PREVIEW', '1') == '1'
 LIVE_HEADER = b'VTDLIVE1'
 MAX_RESPONSE = 128 * 1024
 MAX_SECONDS = 115
 SSH_COMMAND = [SSH, '-F', str(SSH_CONFIG), '-T', ALIAS, 'vtd-transcribe']
-KEY_DELAY_MS = 3
+KEY_DELAY_MS = int(os.environ.get('VTD_KEY_DELAY', 3))
+KEY_HOLD_MS = int(os.environ.get('VTD_KEY_HOLD', 2))
+TYPER = [sys.executable, '-I', '-S', str(Path(__file__).with_name('typer.py'))]
 
 
 def unlocked():
@@ -42,11 +46,11 @@ def still_focused(window):
     except (OSError, ValueError, subprocess.SubprocessError):
         return False
 
-def type_transcript(text, tool='/usr/bin/wtype'):
+def type_transcript(text, tool=TYPER):
     # One line only: never translate a dictated newline into an Enter key.
     line = ' '.join(text.split())
-    subprocess.run([tool, '-d', str(KEY_DELAY_MS), '-'], input=line.encode(),
-                   timeout=10 + len(line) * KEY_DELAY_MS / 1000, check=True)
+    subprocess.run([*tool, str(KEY_DELAY_MS), str(KEY_HOLD_MS)], input=line.encode(),
+                   timeout=10 + len(line) * (KEY_DELAY_MS + KEY_HOLD_MS + 1) / 1000, check=True)
 
 
 def mono_pcm(raw, channel):
@@ -111,12 +115,13 @@ class Live:
                                     stderr=subprocess.DEVNULL)
         try:
             preview = Path(__file__).with_name('preview.py')
-            self.preview = subprocess.Popen([sys.executable, '-I', str(preview), '--layer-shell'],
-                                            env={**os.environ, 'GDK_BACKEND': 'wayland',
-                                                 'LD_PRELOAD': 'libgtk4-layer-shell.so'},
-                                            stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
-                                            stderr=subprocess.DEVNULL)
-            os.set_blocking(self.preview.stdin.fileno(), False)
+            if LIVE_PREVIEW:
+                self.preview = subprocess.Popen([sys.executable, '-I', str(preview), '--layer-shell'],
+                                                env={**os.environ, 'GDK_BACKEND': 'wayland',
+                                                     'LD_PRELOAD': 'libgtk4-layer-shell.so'},
+                                                stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
+                                                stderr=subprocess.DEVNULL)
+                os.set_blocking(self.preview.stdin.fileno(), False)
         except OSError:
             print('vtd: preview renderer unavailable', file=sys.stderr)
         self.writer = threading.Thread(target=self.send)
@@ -236,6 +241,7 @@ def serve():
                     try:
                         recorder = subprocess.Popen(['/usr/bin/pw-record', '--raw', '--rate', '16000',
                                                      '--channels', channels, '--format', 's16',
+                                                     *(['--target', MIC_TARGET] if MIC_TARGET else []),
                                                      '--sample-count', str(MAX_SECONDS * 16000), str(recording)],
                                                     stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL)
                     except OSError:

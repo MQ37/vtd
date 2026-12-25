@@ -338,7 +338,7 @@ fn type_text(cfg: &Config, text: &str) {
     }
 }
 
-fn run_typing_tool(
+pub fn run_typing_tool(
     mut tool: Command,
     delay: u32,
     hold: u32,

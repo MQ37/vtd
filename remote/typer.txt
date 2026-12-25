@@ -1,0 +1,161 @@
+"""Type one line from stdin through the Wayland virtual keyboard protocol.
+
+wtype numbers its keys in order of first use, so an application or input method
+that still has the normal layout loaded turns "k" into whatever sits on that key.
+Here ASCII stays on its US key positions: a stale layout still gives the right text.
+"""
+import os
+import socket
+import struct
+import sys
+import time
+
+LOWER = {2: '1234567890-=', 16: 'qwertyuiop[]', 30: "asdfghjkl;'`", 43: '\\zxcvbnm,./', 57: ' '}
+UPPER = {2: '!@#$%^&*()_+', 16: 'QWERTYUIOP{}', 30: 'ASDFGHJKL:"~', 43: '|ZXCVBNM<>?', 57: ' '}
+ASCII = {}
+for shift, rows in ((1, UPPER), (0, LOWER)):
+    for first, chars in rows.items():
+        ASCII.update({char: (first + i, shift) for i, char in enumerate(chars)})
+# F13 and up: unused on normal keyboards, and the last keycode X11 allows is 255.
+EXTRA = range(183, 248)
+
+
+def segments(text):
+    """Split text so each part needs at most len(EXTRA) characters outside ASCII."""
+    part, extra = '', {}
+    for char in text:
+        if char not in ASCII and char not in extra:
+            if len(extra) == len(EXTRA):
+                yield part, extra
+                part, extra = '', {}
+            extra[char] = (EXTRA[len(extra)], 0)
+        part += char
+    if part:
+        yield part, extra
+
+
+def keymap(extra):
+    levels = {}
+    for char, (code, shift) in sorted({**ASCII, **extra}.items(), key=lambda item: item[1]):
+        levels.setdefault(code, []).append(f'U{ord(char):04X}')
+    codes = ''.join(f'<K{c}> = {c + 8};\n' for c in levels)
+    symbols = ''.join(f'key <K{c}> {{[ {", ".join(names)} ]}};\n' for c, names in levels.items())
+    return ('xkb_keymap {\n'
+            f'xkb_keycodes "vtd" {{\nminimum = 8;\nmaximum = 255;\n{codes}}};\n'
+            'xkb_types "vtd" { include "complete" };\n'
+            'xkb_compatibility "vtd" { include "complete" };\n'
+            f'xkb_symbols "vtd" {{\n{symbols}}};\n}};\n').encode() + b'\0'
+
+
+def string(value):
+    data = value.encode() + b'\0'
+    return struct.pack('=I', len(data)) + data + b'\0' * (-len(data) % 4)
+
+
+class Keyboard:
+    def __init__(self):
+        display = os.path.join(os.environ['XDG_RUNTIME_DIR'], os.environ.get('WAYLAND_DISPLAY', 'wayland-0'))
+        self.sock = socket.socket(socket.AF_UNIX)
+        self.sock.settimeout(5)
+        self.sock.connect(display)
+        self.buffer = b''
+        self.next_id = 2
+        self.globals = {}
+        self.registry = self.new_id()
+        self.send(1, 1, struct.pack('=I', self.registry))
+        self.sync()
+        seat = self.bind('wl_seat')
+        manager = self.bind('zwp_virtual_keyboard_manager_v1')
+        self.id = self.new_id()
+        self.send(manager, 0, struct.pack('=II', seat, self.id))
+
+    def new_id(self):
+        self.next_id += 1
+        return self.next_id - 1
+
+    def send(self, obj, opcode, args=b'', fd=None):
+        message = struct.pack('=II', obj, (8 + len(args)) << 16 | opcode) + args
+        if fd is None:
+            self.sock.sendall(message)
+        else:
+            socket.send_fds(self.sock, [message], [fd])
+
+    def bind(self, interface):
+        if interface not in self.globals:
+            raise OSError(f'compositor does not offer {interface}')
+        obj = self.new_id()
+        self.send(self.registry, 0, struct.pack('=I', self.globals[interface]) + string(interface)
+                  + struct.pack('=II', 1, obj))
+        return obj
+
+    def receive(self, size):
+        while len(self.buffer) < size:
+            data = self.sock.recv(65536)
+            if not data:
+                raise OSError('compositor closed the connection')
+            self.buffer += data
+        data, self.buffer = self.buffer[:size], self.buffer[size:]
+        return data
+
+    def sync(self):
+        """Wait until the compositor has handled everything sent so far."""
+        callback = self.new_id()
+        self.send(1, 0, struct.pack('=I', callback))
+        while True:
+            obj, word = struct.unpack('=II', self.receive(8))
+            args = self.receive((word >> 16) - 8)
+            if obj == callback:
+                return
+            if obj == 1 and word & 0xffff == 0:
+                raise OSError('compositor rejected the virtual keyboard')
+            if obj == self.registry and word & 0xffff == 0:
+                name, length = struct.unpack_from('=II', args)
+                self.globals.setdefault(args[8:8 + length - 1].decode(), name)
+
+    def load(self, data):
+        fd = os.memfd_create('vtd-keymap')
+        try:
+            os.write(fd, data)
+            self.send(self.id, 0, struct.pack('=II', 1, len(data)), fd)
+        finally:
+            os.close(fd)
+        self.sync()
+
+    def modifiers(self, depressed):
+        self.send(self.id, 2, struct.pack('=IIII', depressed, 0, 0, 0))
+
+    def key(self, code, state):
+        self.send(self.id, 1, struct.pack('=III', time.monotonic_ns() // 1_000_000 & 0xffffffff, code, state))
+
+
+def type_line(text, delay, hold):
+    keyboard = Keyboard()
+    for part, extra in segments(text):
+        keyboard.load(keymap(extra))
+        time.sleep(0.05)
+        shifted = 0
+        for char in part:
+            code, shift = extra.get(char) or ASCII[char]
+            if shift != shifted:
+                keyboard.modifiers(shift)
+                shifted = shift
+            keyboard.key(code, 1)
+            time.sleep(hold)
+            keyboard.key(code, 0)
+            time.sleep(delay)
+        if shifted:
+            keyboard.modifiers(0)
+        keyboard.sync()
+        # Removing or changing the layout early would hit keys the application has not read yet.
+        time.sleep(0.15)
+    keyboard.send(keyboard.id, 3)
+    keyboard.sync()
+
+
+if __name__ == '__main__':
+    # One line only: never translate a dictated newline into an Enter key.
+    line = ' '.join(sys.stdin.buffer.read().decode().split())
+    if any(ord(char) < 32 or 127 <= ord(char) < 160 for char in line):
+        sys.exit('vtd: refusing control characters')
+    delay_ms, hold_ms = map(int, sys.argv[1:])
+    type_line(line, delay_ms / 1000, hold_ms / 1000)

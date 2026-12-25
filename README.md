@@ -188,8 +188,8 @@ the lock files, bump `IMAGE` in `src/phonon.rs`, and re-run `vtd install`.
    `whisper-cli` instead.
 5. The resulting text is typed into the focused field via `ydotool type` (1 ms
    between keys and a 2 ms key hold by default). If an app drops characters,
-   try `VTD_KEY_DELAY=2` and `VTD_KEY_HOLD=5`. The remote Omarchy client uses
-   `wtype` and is unaffected by these settings.
+   raise both in `vtd config`. The remote Omarchy client types through its own
+   Wayland virtual keyboard and has the same two settings.
 
 vtd itself is one Rust binary with zero crates; it shells out to `pw-record`, `curl`, `ydotool`,
 `systemctl` and (for `vtd transcribe`) `ffmpeg`.
@@ -231,6 +231,18 @@ and reach it only over Tailscale. Neither keeps recordings or logs transcripts.
   private-CA HTTPS proxy in front of it). The APK is built in podman; see [VTD for Android](android/README.md).
 
 ## Configuration
+
+### Settings screen
+
+`vtd config` opens an interactive screen for the machine it runs on: typing speed, push-to-talk
+key, microphone, backend, live preview and paths, or the matching subset on a
+[remote client](remote/README.md). `t` types a sample into the window with the values on screen and
+reports whether every character arrived, so you can find the fastest reliable speed. `s` saves and
+restarts dictation.
+
+Settings are stored per machine in a systemd drop-in,
+`~/.config/systemd/user/<service>.d/zz-vtd-settings.conf`, which overrides the variables below.
+Delete that file and run `systemctl --user daemon-reload` to undo everything.
 
 ### Custom transcription prompt
 

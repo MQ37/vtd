@@ -6,7 +6,7 @@ use std::process::Command;
 
 /// One `Environment=` line, quoted so spaces survive, `%` is not expanded as a specifier,
 /// and a value cannot smuggle extra directives in through a newline.
-fn env_line(key: &str, val: &str) -> String {
+pub fn env_line(key: &str, val: &str) -> String {
     if val.chars().any(|c| c.is_control()) {
         eprintln!("vtd: refusing {key}: value contains control characters");
         std::process::exit(1);
@@ -299,7 +299,7 @@ pub fn status() {
     }
 }
 
-fn run_systemctl(args: &[&str]) -> bool {
+pub fn run_systemctl(args: &[&str]) -> bool {
     match Command::new("systemctl").arg("--user").args(args).status() {
         Ok(s) if s.success() => true,
         Ok(s) => {
