@@ -113,7 +113,12 @@ printf '%s' 'Česky and English' | cmp - "${0}.input"
         text = 'a' + ''.join(map(chr, range(0x400, 0x4a0))) + 'z'
         parts = list(typer['segments'](text))
         self.assertEqual(''.join(part for part, _ in parts), text)
-        self.assertTrue(all(len({key for key, _ in extra.values()}) == len(extra) <= 65 for _, extra in parts))
+        self.assertTrue(all(len(set(extra.values())) == len(extra) for _, extra in parts))
+
+    def test_accents_never_use_keys_that_desktops_bind(self):
+        mute_volume_power, function_keys, brightness = range(113, 117), range(183, 195), (224, 225)
+        self.assertTrue(set(typer['SPARE']).isdisjoint(
+            {*mute_volume_power, *function_keys, *brightness, *(code for code, _ in typer['ASCII'].values())}))
 
     def test_left_and_right_channels_preserve_sample_bytes(self):
         stereo = b'\x12\x34\x56\x78' * 3

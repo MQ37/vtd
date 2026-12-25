@@ -3,6 +3,8 @@
 wtype numbers its keys in order of first use, so an application or input method
 that still has the normal layout loaded turns "k" into whatever sits on that key.
 Here ASCII stays on its US key positions: a stale layout still gives the right text.
+Other characters go on keys that mean nothing in the US layout, because desktops
+bind the rest: F20 mutes the microphone, F21 toggles the touchpad.
 """
 import os
 import socket
@@ -16,8 +18,8 @@ ASCII = {}
 for shift, rows in ((1, UPPER), (0, LOWER)):
     for first, chars in rows.items():
         ASCII.update({char: (first + i, shift) for i, char in enumerate(chars)})
-# F13 and up: unused on normal keyboards, and the last keycode X11 allows is 255.
-EXTRA = range(183, 248)
+SPARE = (89, 95, 112, 124, 141, 146, 160, 170, 175, 176, 211, 214, 222, 240)
+EXTRA = [(code, shift) for shift in (0, 1) for code in SPARE]
 
 
 def segments(text):
@@ -28,7 +30,7 @@ def segments(text):
             if len(extra) == len(EXTRA):
                 yield part, extra
                 part, extra = '', {}
-            extra[char] = (EXTRA[len(extra)], 0)
+            extra[char] = EXTRA[len(extra)]
         part += char
     if part:
         yield part, extra
