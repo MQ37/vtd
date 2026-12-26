@@ -1,8 +1,10 @@
 # Remote dictation over Tailscale SSH
 
-Hold Right Alt to see a live draft on Omarchy. The client captures with PipeWire and streams 16 kHz mono PCM over the existing Tailscale SSH connection; Ubuntu runs Qwen with its own glossary and returns draft updates. On release the popup closes and VTD types the final text only if the original window still has focus and the session is unlocked. No clipboard or local model is used.
+Hold Right Alt to see a live draft on Omarchy. The client captures with PipeWire and streams 16 kHz mono PCM over the existing Tailscale SSH connection; Ubuntu runs Qwen with its own glossary and returns draft updates. On release the popup closes and VTD types the final text if the original window still has focus and the session is unlocked. Otherwise, or if typing fails, it puts the text on the clipboard and shows a notification. No local model is used.
 
-The gateway accepts one bounded request at a time through the same restricted SSH key and checks both pinned Tailscale endpoints. There is no new listener. Legacy WAV requests still work, and the client retries with a WAV if the live connection fails before insertion. Ubuntu does not save audio; the client removes the capture from its private runtime directory when done. Neither side logs transcript text.
+One recording can last 10 minutes. At the limit the microphone stops and a notification asks you to release the key; everything said until then is inserted. Locking the screen also stops the microphone and copies the text.
+
+The gateway accepts one bounded request at a time through the same restricted SSH key and checks both pinned Tailscale endpoints. There is no new listener. Legacy WAV requests still work, and the client retries with a WAV if the live connection fails before insertion. Ubuntu does not save audio; the client removes the capture from its private runtime directory when done. If transcription still fails after retries, it keeps up to five recordings there (RAM, gone when the service stops) and `vtd retry` transcribes them to the clipboard. Neither side logs transcript text.
 
 Keep the real SSH configuration, IP addresses, key material, glossary, and recordings outside this repository. The settings below use placeholders for deployment-specific values.
 

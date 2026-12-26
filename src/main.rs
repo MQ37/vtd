@@ -25,10 +25,27 @@ fn main() {
         Some("transcribe") => transcribe::run(&args[1..]),
         Some("status") => install::status(),
         Some("config") => settings::run(),
+        Some("retry") => retry(),
         Some("-h") | Some("--help") | Some("help") => print_help(),
         Some(other) => {
             eprintln!("vtd: unknown command {other:?}\n");
             print_help();
+            std::process::exit(1);
+        }
+    }
+}
+
+/// Ask the remote client to transcribe the recordings it kept after a failure.
+fn retry() {
+    let client = config::home_dir().join(".local/lib/vtd-remote/client.py");
+    if !client.exists() {
+        eprintln!("vtd: `retry` is only for a remote dictation client");
+        std::process::exit(1);
+    }
+    match std::process::Command::new("/usr/bin/python3").args(["-I", "-S"]).arg(client).arg("retry").status() {
+        Ok(status) if status.success() => println!("Retrying; a notification shows the result."),
+        _ => {
+            eprintln!("vtd: the remote client is not running");
             std::process::exit(1);
         }
     }
@@ -95,6 +112,7 @@ fn print_help() {
          \x20                        accurate, auto-detects Czech/English; needs `install --heavy`)\n\
          \x20 vtd status             Show backend, model and service status\n\
          \x20 vtd config             Change this machine's settings interactively and test typing\n\
+         \x20 vtd retry              Remote client: transcribe recordings kept after a failure to the clipboard\n\
          \n\
          Configuration (environment variables):\n\
          \x20 VTD_BACKEND            phonon (default), qwen, or whisper\n\

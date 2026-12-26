@@ -6,12 +6,12 @@ use std::path::PathBuf;
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const BYTES_PER_SECOND: usize = 32_000;
 const UPDATE: usize = 2 * BYTES_PER_SECOND;
 const SEGMENT: usize = 12 * BYTES_PER_SECOND;
-const LIMIT: usize = 120 * BYTES_PER_SECOND;
+const LIMIT: usize = 600 * BYTES_PER_SECOND;
 const MINIMUM: usize = BYTES_PER_SECOND * 3 / 10;
 const NEUTRAL: &str = "Transcribe the speech faithfully.";
 
@@ -233,15 +233,17 @@ impl Recording {
                 wav.write(pcm).map_err(|e| e.to_string())?;
                 super::daemon::transcribe_qwen_clip(&socket, &wav.path, prompt.as_deref().unwrap_or(NEUTRAL), final_segment)
             };
-            let result = decode_live(&input, &mut transcribe, |committed, draft| {
+            let mut result = decode_live(&input, &mut transcribe, |committed, draft| {
                 if let Some(preview) = &mut preview {
                     preview.update(committed, draft);
                 }
             });
-            if result.is_err() {
-                // No text has reached the app. A failed committed decode can use the original recording once.
-                let data = input.ready.wait_while(input.data.lock().unwrap(), |data| !data.done).unwrap();
-                return transcribe(&data.pcm[..data.pcm.len() & !1], true);
+            for delay in [0, 3, 6] {
+                if result.is_ok() { break; }
+                // No text has reached the app: decode the whole recording again, segment by segment.
+                drop(input.ready.wait_while(input.data.lock().unwrap(), |data| !data.done).unwrap());
+                thread::sleep(Duration::from_secs(delay));
+                result = decode_live(&input, &mut transcribe, |_, _| {});
             }
             result
         });

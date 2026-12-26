@@ -120,6 +120,42 @@ printf '%s' 'Česky and English' | cmp - "${0}.input"
         self.assertTrue(set(typer['SPARE']).isdisjoint(
             {*mute_volume_power, *function_keys, *brightness, *(code for code, _ in typer['ASCII'].values())}))
 
+    def test_long_recording_is_retried_in_clips_without_losing_samples(self):
+        pcm = SPEECH * 150
+        parts = list(client['clips'](pcm))
+        self.assertEqual(b''.join(parts), pcm)
+        self.assertTrue(all(0 < len(part) <= client['CLIP'] and len(part) % 2 == 0 for part in parts))
+
+    def test_text_that_cannot_be_typed_goes_to_the_clipboard(self):
+        deliver, copied, typed = client['deliver'], [], []
+
+        def failing(_):
+            raise OSError
+        env = {'copy_transcript': lambda text, _: copied.append(text), 'notify': lambda _: None}
+        with patch.dict(deliver.__globals__, env, still_focused=lambda w: w == 'here', type_transcript=typed.append):
+            deliver('one', 'here')
+            deliver('two', 'elsewhere')
+            deliver('three', None)
+        with patch.dict(deliver.__globals__, env, still_focused=lambda _: True, type_transcript=failing):
+            deliver('four', 'here')
+        self.assertEqual((typed, copied), (['one'], ['two', 'three', 'four']))
+
+    def test_ten_minutes_of_live_audio_is_accepted_whole(self):
+        frames = []
+
+        def decode(wav, final):
+            if final:
+                with wave.open(io.BytesIO(wav)) as reader:
+                    frames.append(reader.getnframes())
+            return 'x'
+        sent = io.BytesIO()
+        server['stream_dictation'](io.BytesIO(SPEECH * client['MAX_SECONDS']), decode,
+                                   lambda event: sent.write(__import__('json').dumps(event).encode() + b'\n'))
+        self.assertEqual(sum(frames), client['MAX_SECONDS'] * 16000)
+        sent.seek(0)
+        text = client['receive_transcript'](sent, lambda _: None)
+        self.assertEqual(len(text.split()), len(frames))
+
     def test_left_and_right_channels_preserve_sample_bytes(self):
         stereo = b'\x12\x34\x56\x78' * 3
         self.assertEqual(client['mono_pcm'](stereo, 'left'), b'\x12\x34' * 3)

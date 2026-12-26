@@ -19,7 +19,8 @@ LIVE_HEADER = b'VTDLIVE1'
 RATE = 16000
 UPDATE = 2 * RATE * 2
 SEGMENT = 12 * RATE * 2
-MAX_PCM = 120 * RATE * 2
+LIVE_SECONDS = 600
+MAX_PCM = (LIVE_SECONDS + 5) * RATE * 2
 NEUTRAL_PROMPT = b'Transcribe the speech faithfully.'
 
 
@@ -179,7 +180,7 @@ def main():
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
 
         def live(source):
-            signal.alarm(150)
+            signal.alarm(LIVE_SECONDS + 90)
 
             def decode(wav, final):
                 if final:

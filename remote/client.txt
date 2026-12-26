@@ -21,19 +21,26 @@ MIC_TARGET = os.environ.get('VTD_MIC_TARGET')
 LIVE_PREVIEW = os.environ.get('VTD_LIVE_PREVIEW', '1') == '1'
 LIVE_HEADER = b'VTDLIVE1'
 MAX_RESPONSE = 128 * 1024
-MAX_SECONDS = 115
+MAX_SECONDS = 600
+CLIP = 12 * 16000 * 2  # same window as live decoding; Qwen skips speech in much longer clips
+RETRY_DELAYS = (0, 2, 5)
+KEEP_UNSENT = 5
 SSH_COMMAND = [SSH, '-F', str(SSH_CONFIG), '-T', ALIAS, 'vtd-transcribe']
 KEY_DELAY_MS = int(os.environ.get('VTD_KEY_DELAY', 3))
 KEY_HOLD_MS = int(os.environ.get('VTD_KEY_HOLD', 2))
 TYPER = [sys.executable, '-I', '-S', str(Path(__file__).with_name('typer.py'))]
 
 
-def unlocked():
+def lock_state():
     try:
         p = subprocess.run(['/usr/bin/hyprctl', 'locked'], capture_output=True, timeout=2, check=True)
-        return p.stdout.strip() == b'false'
+        return p.stdout.strip()
     except (OSError, subprocess.SubprocessError):
-        return False
+        return None
+
+
+def unlocked():
+    return lock_state() == b'false'
 
 
 def focused_window():
@@ -63,15 +70,19 @@ def mono_pcm(raw, channel):
     return samples[0 if channel == 'left' else 1::2].tobytes()
 
 
-def prepare_audio(path, channel):
-    channels = 1 if channel == 'mono' else 2
-    with path.open('rb') as raw:
-        limit = 120 * 16000 * 2 * channels
-        pcm = mono_pcm(raw.read(limit + 1), channel)
-        if not pcm or len(pcm) > 120 * 32000:
-            raise ValueError('unexpected capture duration')
-    peak = max(map(abs, array.array('h', pcm)))
-    print(f'vtd: captured {len(pcm) // 2} samples ({channel}), peak {peak}/32768', file=sys.stderr)
+def clips(pcm):
+    """Split at the quietest point in the last 5 s of each clip; no sample is lost."""
+    block = 1600
+    while len(pcm) > CLIP:
+        tail = array.array('h', pcm[CLIP - 160000:CLIP])
+        at = min(range(len(tail) - block, 0, -block), key=lambda i: sum(map(abs, tail[i - block:i + block])))
+        cut = CLIP - 160000 + at * 2
+        yield pcm[:cut]
+        pcm = pcm[cut:]
+    yield pcm
+
+
+def wav_bytes(pcm):
     out = io.BytesIO()
     with wave.open(out, 'wb') as wav:
         wav.setparams((1, 2, 16000, 0, 'NONE', 'not compressed'))
@@ -79,9 +90,82 @@ def prepare_audio(path, channel):
     return out.getvalue()
 
 
+def transcribe_file(path):
+    """Transcribe a stopped capture in clips, retrying each one."""
+    raw = path.read_bytes()
+    pcm = mono_pcm(raw[:len(raw) - len(raw) % 4], CAPTURE_CHANNEL)
+    if not pcm:
+        return ''
+    peak = max(map(abs, array.array('h', pcm)))
+    print(f'vtd: captured {len(pcm) // 2} samples ({CAPTURE_CHANNEL}), peak {peak}/32768', file=sys.stderr)
+    texts = []
+    for clip in clips(pcm):
+        audio = wav_bytes(clip)
+        for delay in RETRY_DELAYS:
+            time.sleep(delay)
+            try:
+                result = subprocess.run(SSH_COMMAND, input=audio, stdout=subprocess.PIPE, timeout=32, check=True)
+                break
+            except (OSError, subprocess.SubprocessError) as problem:
+                error = problem
+        else:
+            raise error
+        texts.append(result.stdout.decode().strip())
+    return ' '.join(filter(None, texts))
+
+
+def notify(message):
+    try:
+        subprocess.run(['/usr/bin/notify-send', '-a', 'VTD', 'Dictation', message], timeout=5)
+    except (OSError, subprocess.SubprocessError):
+        pass
+
+
+def copy_transcript(text, reason):
+    subprocess.run(['/usr/bin/wl-copy'], input=' '.join(text.split()).encode(), stdout=subprocess.DEVNULL,
+                   stderr=subprocess.DEVNULL, timeout=5, check=True)
+    print(f'vtd: {reason}; transcript copied to the clipboard', file=sys.stderr)
+    notify(f'{reason}. The text is on the clipboard.')
+
+
+def deliver(text, window):
+    if window is None:
+        return copy_transcript(text, 'Screen locked')
+    if not still_focused(window):
+        return copy_transcript(text, 'Window changed')
+    try:
+        type_transcript(text)
+        print('vtd: transcript inserted', file=sys.stderr)
+    except (OSError, subprocess.SubprocessError):
+        copy_transcript(text, 'Typing failed')
+
+
+def keep_unsent(recording):
+    recording.rename(RUNTIME / f'unsent-{time.time_ns()}.pcm')
+    for old in sorted(RUNTIME.glob('unsent-*.pcm'))[:-KEEP_UNSENT]:
+        old.unlink()
+
+
+def retry_unsent():
+    waiting = sorted(RUNTIME.glob('unsent-*.pcm'))
+    if not waiting:
+        return notify('No kept recording to retry.')
+    try:
+        text = ' '.join(filter(None, map(transcribe_file, waiting)))
+        if text:
+            copy_transcript(text, 'Kept recording transcribed')
+        else:
+            notify('No speech found in the kept recording.')
+        for path in waiting:
+            path.unlink()
+    except (OSError, ValueError, wave.Error, EOFError, subprocess.SubprocessError) as error:
+        print(f'vtd: retry failed ({type(error).__name__})', file=sys.stderr)
+        notify('Retry failed. The recording is still kept.')
+
+
 def receive_transcript(stream, render):
     final = None
-    for _ in range(125):
+    for _ in range(2 * MAX_SECONDS):
         line = stream.readline(MAX_RESPONSE + 1)
         if not line:
             if final is None:
@@ -176,7 +260,7 @@ class Live:
         if cancel:
             self.ssh.kill()
         try:
-            status = self.ssh.wait(timeout=32)
+            status = self.ssh.wait(timeout=60)
         except subprocess.TimeoutExpired:
             self.ssh.kill()
             status = self.ssh.wait()
@@ -199,6 +283,7 @@ def serve():
     started = 0
     live = None
     window = None
+    limit_reported = False
     path = RUNTIME / 'control.sock'
     path.unlink(missing_ok=True)
     with socket.socket(socket.AF_UNIX) as control:
@@ -208,23 +293,26 @@ def serve():
         control.settimeout(0.5)
         try:
             while True:
-                if recorder is not None and (time.monotonic() - started > MAX_SECONDS
-                                             or not still_focused(window)):
-                    recorder.kill()
-                    recorder.wait()
-                    recorder = None
-                    if live is not None:
-                        live.finish(cancel=True)
-                        live = None
-                    recording.unlink(missing_ok=True)
-                    recording = None
-                try:
-                    conn, _ = control.accept()
-                except TimeoutError:
+                if recorder is not None and lock_state() == b'true':
+                    # Close the microphone, but keep what was said.
+                    window = None
+                    action = b'stop'
+                else:
+                    if recorder is not None and not limit_reported and time.monotonic() - started > MAX_SECONDS:
+                        # pw-record stops itself here. Wait for the key release: typing under a held Alt is unsafe.
+                        limit_reported = True
+                        print('vtd: recording limit reached', file=sys.stderr)
+                        notify(f'{MAX_SECONDS // 60}-minute limit reached. Release the key to insert the text.')
+                    try:
+                        conn, _ = control.accept()
+                    except TimeoutError:
+                        continue
+                    with conn:
+                        conn.settimeout(1)
+                        action = conn.recv(32)
+                if action == b'retry' and recorder is None:
+                    retry_unsent()
                     continue
-                with conn:
-                    conn.settimeout(1)
-                    action = conn.recv(32)
                 if action == b'start' and recorder is None:
                     if not unlocked():
                         continue
@@ -237,6 +325,7 @@ def serve():
                     with tempfile.NamedTemporaryFile(dir=RUNTIME, suffix='.pcm', delete=False) as f:
                         recording = Path(f.name)
                     started = time.monotonic()
+                    limit_reported = False
                     channels = '1' if CAPTURE_CHANNEL == 'mono' else '2'
                     try:
                         recorder = subprocess.Popen(['/usr/bin/pw-record', '--raw', '--rate', '16000',
@@ -261,24 +350,20 @@ def serve():
                         recorder.terminate()
                         recorder.wait(timeout=2)
                         recorder = None
-                        if elapsed >= 0.3 and still_focused(window):
+                        if elapsed >= 0.3:
                             text = live.finish() if live is not None else None
                             live = None
                             if text is None:
                                 print('vtd: live transcription unavailable, using batch', file=sys.stderr)
-                                audio = prepare_audio(recording, CAPTURE_CHANNEL)
-                                result = subprocess.run(SSH_COMMAND, input=audio, stdout=subprocess.PIPE,
-                                                        timeout=32, check=True)
-                                text = result.stdout.decode().strip()
-                            if text and still_focused(window):
-                                type_transcript(text)
-                                print('vtd: transcript inserted', file=sys.stderr)
-                            elif text:
-                                print('vtd: focus changed; transcript not inserted', file=sys.stderr)
+                                text = transcribe_file(recording)
+                            if text:
+                                deliver(text, window)
                             else:
                                 print('vtd: backend returned no speech', file=sys.stderr)
                     except (OSError, ValueError, wave.Error, EOFError, subprocess.SubprocessError) as error:
-                        print(f'vtd: remote dictation failed ({type(error).__name__})', file=sys.stderr)
+                        print(f'vtd: remote dictation failed ({type(error).__name__}); recording kept', file=sys.stderr)
+                        keep_unsent(recording)
+                        notify('Transcription failed. The recording is kept until logout; run "vtd retry" to try again.')
                     finally:
                         if recorder is not None:
                             recorder.kill()
@@ -313,10 +398,10 @@ def serve():
 if __name__ == '__main__':
     if sys.argv[1:] == ['serve']:
         serve()
-    elif len(sys.argv) == 2 and sys.argv[1] in ('start', 'stop'):
+    elif len(sys.argv) == 2 and sys.argv[1] in ('start', 'stop', 'retry'):
         with socket.socket(socket.AF_UNIX) as conn:
             conn.settimeout(1)
             conn.connect(str(RUNTIME / 'control.sock'))
             conn.sendall(sys.argv[1].encode())
     else:
-        sys.exit('usage: vtd-remote-client serve|start|stop')
+        sys.exit('usage: vtd-remote-client serve|start|stop|retry')
