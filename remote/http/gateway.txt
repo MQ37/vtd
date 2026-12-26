@@ -23,12 +23,12 @@ import threading
 import time
 import wave
 
-MAX_SECONDS = 120
+MAX_SECONDS = 600
 MAX_BODY = 44 + MAX_SECONDS * 16000 * 2 + 4096  # 16 kHz mono s16 WAV plus header slack
 MAX_CONNECTIONS = 4
 READ_TIMEOUT = 10       # seconds per socket read
-BODY_DEADLINE = 60      # seconds to receive a whole upload
-DECODE_TIMEOUT = 20     # seconds per backend attempt (at most two attempts)
+BODY_DEADLINE = 300     # seconds to receive a whole upload (19 MB for 10 minutes)
+DECODE_TIMEOUT = 20     # seconds per backend attempt (at most two per segment)
 TAILNET = (ipaddress.ip_network('100.64.0.0/10'), ipaddress.ip_network('fd7a:115c:a1e0::/48'))
 IP_FREEBIND = 15
 
@@ -54,7 +54,7 @@ def read_secret(path):
 
 
 def check_wav(audio):
-    """Raise ValueError unless audio is a complete 16 kHz mono 16-bit WAV of 0-120 s."""
+    """Raise ValueError unless audio is a complete 16 kHz mono 16-bit WAV within the limit."""
     try:
         with wave.open(io.BytesIO(audio), 'rb') as wav:
             params = (wav.getnchannels(), wav.getsampwidth(), wav.getframerate())
@@ -114,7 +114,13 @@ class Engine:
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError as e:
                 raise Busy() from e
-            return self.speech['transcribe_dictation'](audio, self.socket_path, self.prompt(), timeout=DECODE_TIMEOUT)
+            with wave.open(io.BytesIO(audio), 'rb') as wav:
+                pcm = wav.readframes(wav.getnframes())
+            prompt = self.prompt()
+            texts = [self.speech['transcribe_dictation'](self.speech['clip_wav'](segment), self.socket_path, prompt,
+                                                         timeout=DECODE_TIMEOUT)
+                     for segment in self.speech['segments'](pcm)]
+            return ' '.join(filter(None, texts))
 
 
 class Handler(http.server.BaseHTTPRequestHandler):

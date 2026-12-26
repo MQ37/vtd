@@ -154,8 +154,8 @@ final class Gateway {
     }
 
     Result transcribe(byte[] wav) {
-        // The gateway allows two 20 s decode attempts; leave room for the upload.
-        return call("POST", "/v1/transcribe", wav, 60000);
+        // Ten minutes of speech decode in under a minute; leave room for a slow server.
+        return call("POST", "/v1/transcribe", wav, 180000);
     }
 
     private Result call(String method, String path, byte[] body, int readTimeout) {

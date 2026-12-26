@@ -43,7 +43,7 @@ import android.widget.Toast;
 public final class BubbleService extends AccessibilityService implements Recorder.Listener {
     static BubbleService running; // main thread only
 
-    private static final long HIDE_MS = 10 * 60_000L, DEBOUNCE_MS = 400, WARN_AT_MS = 110_000;
+    private static final long HIDE_MS = 10 * 60_000L, DEBOUNCE_MS = 400, WARN_AT_MS = (Recorder.MAX_SECONDS - 30) * 1000L;
     private final Handler ui = new Handler(Looper.getMainLooper());
     private final Runnable refresh = this::refresh, tick = this::tick;
     private final Runnable settle = () -> {

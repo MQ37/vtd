@@ -98,6 +98,15 @@ def quiet_cut(pcm):
     return at * 2
 
 
+def segments(pcm):
+    """Split a finished recording at quiet points; Qwen skips speech in long files."""
+    while len(pcm) > SEGMENT:
+        cut = quiet_cut(pcm[:SEGMENT])
+        yield pcm[:cut]
+        pcm = pcm[cut:]
+    yield pcm
+
+
 def stream_dictation(source, decode, emit):
     """Redecode the current segment; commit each quiet cut exactly once."""
     pending = bytearray()

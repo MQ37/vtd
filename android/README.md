@@ -38,7 +38,7 @@ Wispr Flow documents its Android bubble in the most detail, so it is the main re
 - 52 dp circle, snaps to the left or right edge, remembers side and height *relative to the keyboard top*, never covers the keyboard. Default: right edge, clear of a chat app's input row.
 - Drag to the ✕ target at the bottom centre to hide it for 10 minutes; opening the app brings it back.
 - Tap: record. Tap again: stop and insert. ✕ (placed away from the bubble) discards while recording or transcribing. Taps within 400 ms of a state change are ignored.
-- Recording: red bubble with a live level ring and a `0:07` timer that starts only when the microphone delivers audio; music pauses (transient audio focus). Cap 2:00 (the gateway's limit) with a haptic warning at 1:50; at the cap it stops and transcribes.
+- Recording: red bubble with a live level ring and a `0:07` timer that starts only when the microphone delivers audio; music pauses (transient audio focus). Cap 10:00 (the gateway's limit) with a haptic warning at 9:30; at the cap it stops and transcribes.
 - Transcribing: spinner, ✕ only. Inserted: green ✓ for 0.7 s. Error: amber bubble with a one-line label: *Tailscale is off*, *Can't reach server*, *Wrong token*, *Server busy*, *Speech server down*, *Took too long*, *Nothing heard*, *Microphone blocked*, *Set up VTD first*. For network/server errors the audio stays in memory and tapping the bubble retries; ✕ discards.
 - Haptics on start, stop, insert and error.
 
@@ -70,7 +70,7 @@ Android may show a notification a day later asking whether VTD should keep acces
 - The bubble appears on the right whenever the keyboard is open, in any field. Tap to record (it turns red, shows a timer and a level ring, and music pauses); tap again to insert. ✕ next to the timer discards.
 - If something goes wrong the bubble turns amber with the reason. For network and server problems the recording is kept: tap the bubble to send it again.
 - Drag the bubble anywhere along either edge; it remembers the side and its height above the keyboard. Drop it on the ✕ at the bottom to hide it for 10 minutes; opening VTD brings it back.
-- Recording stops by itself at 2:00 (the gateway's limit) and is transcribed; at 1:50 it vibrates and turns orange.
+- Recording stops by itself at 10:00 (the gateway's limit) and is transcribed; at 9:30 it vibrates and turns orange.
 
 ## Build and test
 
@@ -80,7 +80,7 @@ Everything runs in rootless Podman; nothing Android-related is installed on the 
 ./build.sh                    # APK at /dev/shm/vtd-android-$UID/vtd.apk (OUT=... to change)
 tools/emulator-test.sh 36     # Android 16 emulator, needs /dev/kvm
 tools/emulator-test.sh 37     # Android 17
-E2E_LONG=1 tools/emulator-test.sh 36   # adds silence and the 2-minute cap (about 3 more minutes)
+E2E_LONG=1 tools/emulator-test.sh 36   # adds silence and the 10-minute cap (about 11 more minutes)
 ```
 
 `build.sh` builds the image from `Containerfile` on first use (pinned JDK base image and command-line tools checksum; SDK packages are checked by `sdkmanager`). The debug signing key is created once in `$VTD_ANDROID_KEYS` (default `~/.local/share/vtd-android/keys`); keep it, or Android will refuse to update the app over an older install.
@@ -96,7 +96,7 @@ The emulator test boots a fresh headless emulator with no network, runs the real
 | Errors | speech server down, server busy (another decode holds the lock), Tailscale path gone, wrong token: nothing inserted, one tap retries the kept recording and inserts it once |
 | Cancel | ✕ sends nothing and inserts nothing |
 | Bubble | drag to the left edge is remembered; drop on ✕ hides it; opening the app brings it back |
-| Long (`E2E_LONG=1`) | silence inserts nothing; the 2-minute cap sends exactly 120 s and inserts; overlay haptics reach the vibrator |
+| Long (`E2E_LONG=1`) | silence inserts nothing; the 10-minute cap sends exactly 600 s and inserts; overlay haptics reach the vibrator |
 
 Screenshots land in `$OUT/shots`.
 

@@ -10,7 +10,7 @@ Every request needs `Authorization: Bearer TOKEN`; otherwise `401`.
 
 | Request | Answer |
 | --- | --- |
-| `GET /v1/health` | `200 {"ok": true, "backend": true, "max_seconds": 120}`; `backend` says whether the Qwen socket accepts connections |
+| `GET /v1/health` | `200 {"ok": true, "backend": true, "max_seconds": 600}`; `backend` says whether the Qwen socket accepts connections |
 | `POST /v1/transcribe` with a 16 kHz mono 16-bit WAV body (`Content-Length` required) | `200 {"text": "..."}` (may be empty when nothing was heard) |
 
 Errors are JSON `{"error": "..."}`: `400 bad_audio`, `404`, `405`, `408 upload_timeout`, `411 length_required` (chunked uploads are refused), `413 too_large` (decided from `Content-Length` before reading), `429 busy` with `Retry-After: 2` (another decode is running, including one from the SSH gateway), `502 backend_error`, `503 backend_unavailable` (Qwen down), `504 backend_timeout`. A fifth simultaneous connection gets a bare `503`.
@@ -18,7 +18,7 @@ Errors are JSON `{"error": "..."}`: `400 bad_audio`, `404`, `405`, `408 upload_t
 ## Bounds
 
 - Listens only on a Tailscale address (`100.64.0.0/10` or `fd7a:115c:a1e0::/48`); any other `--listen`, including `0.0.0.0`, is refused. Clients must also come from a tailnet address, or only from `--allow-peer` addresses when given. Uses `IP_FREEBIND` so it can start before `tailscaled` brings the address up. Do not expose it through Funnel, Serve or any tunnel.
-- Upload ≤ 120 s of audio (≈ 3.8 MB), 10 s per socket read, 60 s for the whole upload; at most 4 connections; 20 s per backend attempt, at most two attempts.
+- Upload ≤ 10 minutes of audio (≈ 19 MB), 10 s per socket read, 5 minutes for the whole upload; at most 4 connections. Audio is decoded in segments of at most 12 s, because the model skips speech in long files; 20 s per backend attempt, at most two attempts per segment. A reverse proxy in front needs a matching body limit and read timeout.
 - The token is compared in constant time (for equal lengths), read once at start from a `0600` file owned by the service user, 32–1024 printable characters.
 - Traffic is plain HTTP inside Tailscale's WireGuard tunnel. The app refuses plain HTTP to anything that is not a Tailscale address or `*.ts.net` name.
 

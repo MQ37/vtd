@@ -109,7 +109,7 @@ class GatewayTest(unittest.TestCase):
         self.assertEqual(self.backend.prompts, [])
 
     def test_health_reports_backend(self):
-        self.assertEqual(self.request('GET', '/v1/health')[:2], (200, {'ok': True, 'backend': False, 'max_seconds': 120}))
+        self.assertEqual(self.request('GET', '/v1/health')[:2], (200, {'ok': True, 'backend': False, 'max_seconds': 600}))
         self.start_backend([])
         self.assertEqual(self.request('GET', '/v1/health')[1]['backend'], True)
 
@@ -136,6 +136,19 @@ class GatewayTest(unittest.TestCase):
         self.assertEqual(r.getheader('Retry-After'), '2')
         self.assertEqual(self.backend.prompts, [])
 
+    def test_ten_minutes_are_decoded_in_short_segments_without_losing_samples(self):
+        frames = []
+
+        def decode(audio, path, prompt, timeout):
+            with wave.open(io.BytesIO(audio)) as reader:
+                frames.append(reader.getnframes())
+            return f's{len(frames)}'
+        self.engine.speech['transcribe_dictation'] = decode
+        status, reply = self.request('POST', '/v1/transcribe', wav(600))[:2]
+        self.assertEqual((status, sum(frames)), (200, 600 * 16000))
+        self.assertLessEqual(max(frames), 12 * 16000)
+        self.assertEqual(reply, {'text': ' '.join(f's{i + 1}' for i in range(len(frames)))})
+
     def test_backend_down_and_timeout(self):
         self.assertEqual(self.request('POST', '/v1/transcribe', wav())[:2], (503, {'error': 'backend_unavailable'}))
         transcribe = self.engine.speech['transcribe']
@@ -147,7 +160,7 @@ class GatewayTest(unittest.TestCase):
     def test_rejects_bad_audio_and_sizes(self):
         self.start_backend([])
         cases = [(b'not a wav', 400), (wav(rate=44100), 400), (wav(channels=2), 400), (wav()[:-10], 400),
-                 (wav(seconds=121), 413), (b'', 400)]
+                 (wav(seconds=600.01), 400), (b'', 400)]
         for body, code in cases:
             self.assertEqual(self.request('POST', '/v1/transcribe', body)[0], code)
         self.assertEqual(self.request('POST', '/v1/transcribe', None, headers={'Transfer-Encoding': 'chunked'})[0], 411)

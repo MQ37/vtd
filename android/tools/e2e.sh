@@ -193,7 +193,7 @@ shot 18-wrong-token
 check "wrong token: nothing inserted" sh -c "! $U text 'Hello from VTD' >/dev/null"
 
 echo "debug log:"; adb logcat -d -s vtdbg | sed 's/^/  /'
-# ---- 11. optional long cases (E2E_LONG=1): silence, and the 2-minute cap ----
+# ---- 11. optional long cases (E2E_LONG=1): silence, and the 10-minute cap ----
 if [ -n "${E2E_LONG:-}" ]; then
   adb shell am start -n io.github.mq37.vtd/.Main >/dev/null; sleep 2
   $U tap '••••'; sleep 1; adb shell input keyevent KEYCODE_MOVE_END; adb shell input keyevent KEYCODE_DEL
@@ -206,9 +206,9 @@ if [ -n "${E2E_LONG:-}" ]; then
   check "silence inserts nothing" sh -c "! $U text 'Hello from VTD' >/dev/null"
   search_field
   before=$(requests)
-  tapb; sleep 112; shot 20-cap-warning; sleep 12
-  check "2-minute cap stops and transcribes on its own" sh -c "$U text 'Hello from VTD' | grep -qx 'Hello from VTD.'"
-  check "capped recording is exactly 120 s" sh -c "tail -1 /tmp/e2e-requests.log | grep -q '^120.00s'"
+  tapb; sleep 580; shot 20-cap-warning; sleep 35
+  check "10-minute cap stops and transcribes on its own" sh -c "$U text 'Hello from VTD' | grep -q 'Hello from VTD. Hello from VTD.'"
+  check "capped recording is exactly 600 s" sh -c "tail -n +$((before + 1)) /tmp/e2e-requests.log | awk '{s += \$1} END {exit !(s > 599.7 && s < 600.3)}'"
   check "haptics fired from the overlay" sh -c "adb shell dumpsys vibrator_manager | grep -q 'io.github.mq37.vtd'"
 fi
 

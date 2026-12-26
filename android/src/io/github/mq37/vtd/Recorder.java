@@ -12,7 +12,7 @@ import java.io.ByteArrayOutputStream;
 /** 16 kHz mono 16-bit capture into memory; the result is a complete WAV. Never touches disk. */
 final class Recorder implements Runnable {
     static final int RATE = 16000;
-    static final int MAX_SECONDS = 120; // the gateway's limit
+    static final int MAX_SECONDS = 600; // the gateway's limit
     private static final int MAX_BYTES = MAX_SECONDS * RATE * 2;
 
     interface Listener {
